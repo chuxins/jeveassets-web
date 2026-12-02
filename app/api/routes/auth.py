@@ -157,18 +157,25 @@ def _handle_callback(
                 character.device_id = device_id
         user = target
 
-        # 该账号其他无主角色也一并认领：谁先登录谁拿到，
-        # 之后别的设备就看不到了——这正好是「设备隔离」想要的效果
+        # 认领无主 / 失联角色：
+        #   - device_id 为空 → 设备隔离上线之前的老数据；
+        #   - device_id 指向一台**从来没出现过**的设备 → 那个设备 id 已经无法重现
+        #     （清 cookie、重装浏览器都会这样），角色会永久不可见，得救回来。
+        #
+        # 只认「没见过」的设备，不认「见过但现在没活跃会话」的——
+        # 后者只是那台设备暂时没开，不该被别的设备抢走角色。
+        from app.models import UserSession
+
+        known_devices = {d for (d,) in db.execute(select(UserSession.device_id).distinct())}
         adopted = 0
         for orphan in db.scalars(
-            select(Character).where(
-                Character.user_id == user.id, Character.device_id.is_(None)
-            )
+            select(Character).where(Character.user_id == user.id)
         ):
-            orphan.device_id = device_id
-            adopted += 1
+            if not orphan.device_id or orphan.device_id not in known_devices:
+                orphan.device_id = device_id
+                adopted += 1
         if adopted:
-            log.info("把 %s 个无主角色绑定到设备 %s…", adopted, device_id[:8])
+            log.info("把 %s 个角色绑定到设备 %s…", adopted, device_id[:8])
 
         granted = oauth.store_tokens(character, token, pending.scopes)
         # 「请求了但没授予」的 scope 记进 missing_scopes，界面上能直接看到缺什么
