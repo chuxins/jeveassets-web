@@ -9,6 +9,7 @@ ESI 的两个端点：
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from typing import Any
 
@@ -22,6 +23,8 @@ from app.services.esi.client import EsiClient
 from app.services.upsert import upsert
 
 SKILL_FIELDS = ("active_level", "trained_level", "skillpoints", "updated_at")
+
+log = logging.getLogger(__name__)
 
 
 def _parse_time(raw: Any) -> datetime | None:
@@ -38,7 +41,11 @@ class SkillsGetter(BaseGetter):
     default_ttl = 3600
 
     def fetch(self, client: EsiClient, character: Character) -> Any:
-        return client.get(f"/characters/{character.character_id}/skills/")
+        # `client.get()` 返回 `(json, headers)` 元组——直接 return 会让 convert 收到
+        # 元组，`isinstance(payload, dict)` 判否，静默变成空列表：
+        # 任务显示 ok，但一条数据都没写。这个坑踩过一次。
+        payload, _headers = client.get(f"/characters/{character.character_id}/skills/")
+        return payload
 
     def convert(self, payload: Any, character: Character) -> list[dict[str, Any]]:
         if not isinstance(payload, dict):
@@ -62,8 +69,21 @@ class SkillsGetter(BaseGetter):
 
     def persist(self, db: Session, character: Character, rows: list[dict[str, Any]]) -> int:
         if not rows:
-            db.execute(delete(CharacterSkill).where(CharacterSkill.character_id == character.id))
-            db.commit()
+            # 已训练技能不可能为 0——空列表只可能是权限不够或解析失败。
+            # 以前这里静默清空，任务状态还是 ok，排查了很久才发现。
+            existing = db.scalar(
+                select(func.count()).select_from(CharacterSkill).where(
+                    CharacterSkill.character_id == character.id
+                )
+            )
+            if existing:
+                log.warning(
+                    "角色 %s 的技能返回空，保留库里已有的 %s 条（可能是 scope 或解析问题）",
+                    character.name,
+                    existing,
+                )
+                return 0
+            log.warning("角色 %s 的技能返回空，且库里也没有", character.name)
             return 0
         written = upsert(
             db,
@@ -97,7 +117,8 @@ class SkillQueueGetter(BaseGetter):
     default_ttl = 600
 
     def fetch(self, client: EsiClient, character: Character) -> Any:
-        return client.get(f"/characters/{character.character_id}/skillqueue/")
+        payload, _headers = client.get(f"/characters/{character.character_id}/skillqueue/")
+        return payload
 
     def convert(self, payload: Any, character: Character) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []

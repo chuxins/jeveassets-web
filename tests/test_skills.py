@@ -193,5 +193,73 @@ class TestSkillsGetter(unittest.TestCase):
         self.assertEqual(rows[0]["finish_date"].year, 2026)
 
 
+class TestSkillsFetchReturnType(unittest.TestCase):
+    """`client.get()` 返回 `(json, headers)` 元组。
+
+    fetch 如果直接把它返回，convert 收到元组 → isinstance(dict) 判否 →
+    静默变成空列表：任务状态 ok，但一条数据都没写。踩过一次，必须钉住。
+    """
+
+    class FakeClient:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def get(self, path, params=None):  # noqa: ANN001
+            return self.payload, {"x-pages": "1"}
+
+    def setUp(self) -> None:
+        self.db = make_db()
+        self.user = User(display_name="op")
+        self.db.add(self.user)
+        self.db.commit()
+        self.char = Character(user_id=self.user.id, character_id=1001, name="a")
+        self.db.add(self.char)
+        self.db.commit()
+
+    def tearDown(self) -> None:
+        self.db.close()
+
+    def test_skills_fetch_unwraps_tuple(self) -> None:
+        payload = {"total_sp": 1, "skills": [{"skill_id": 3300}]}
+        out = SkillsGetter().fetch(self.FakeClient(payload), self.char)
+        self.assertIsInstance(out, dict, "fetch 必须解包，不能把元组传下去")
+        self.assertIn("skills", out)
+
+    def test_skillqueue_fetch_unwraps_tuple(self) -> None:
+        payload = [{"skill_id": 3300, "queue_position": 0}]
+        out = SkillQueueGetter().fetch(self.FakeClient(payload), self.char)
+        self.assertIsInstance(out, list, "skillqueue 返回列表，不能是元组")
+
+    def test_end_to_end_through_convert_and_persist(self) -> None:
+        """fetch → convert → persist 走一遍，库里必须真的有数据。"""
+        payload = {
+            "total_sp": 256000,
+            "skills": [
+                {"skill_id": 3300, "active_skill_level": 5, "trained_skill_level": 5, "skillpoints_in_skill": 256000},
+            ],
+        }
+        g = SkillsGetter()
+        raw = g.fetch(self.FakeClient(payload), self.char)
+        rows = g.convert(raw, self.char)
+        self.assertEqual(len(rows), 1)
+        g.persist(self.db, self.char, rows)
+        self.assertEqual(skills_summary(self.db, [self.char.id])["skill_count"], 1)
+
+    def test_empty_does_not_wipe_existing(self) -> None:
+        """返回空时保留已有数据，不要静默清空。"""
+        g = SkillsGetter()
+        g.persist(self.db, self.char, g.convert(
+            {"skills": [{"skill_id": 1, "skillpoints_in_skill": 100}]}, self.char
+        ))
+        self.assertEqual(skills_summary(self.db, [self.char.id])["skill_count"], 1)
+
+        written = g.persist(self.db, self.char, [])
+        self.assertEqual(written, 0)
+        self.assertEqual(
+            skills_summary(self.db, [self.char.id])["skill_count"], 1,
+            "空结果不该把已有技能清掉",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,10 +1,19 @@
-"""检查 /api/comparison 和 /api/skills 的返回。"""
+"""检查 /api/comparison 和 /api/skills 的返回。
+
+用法：python scripts/check_new_apis.py [base_url]
+本地默认 http://localhost；服务器上要打 http://127.0.0.1:5098
+（80 端口是 nginx，server_name 不匹配 localhost 会走到别的站点）。
+"""
+import sys
+
 import httpx
 from sqlalchemy import select, text
 
 from app.db import SessionLocal
 from app.models import Character, User, UserSession
 from app.security import new_session_id
+
+BASE = sys.argv[1] if len(sys.argv) > 1 else "http://localhost"
 
 db = SessionLocal()
 user = db.scalar(select(User).order_by(User.id))
@@ -16,7 +25,7 @@ db.commit()
 db.close()
 
 c = httpx.Client(
-    base_url="http://localhost", timeout=60, cookies={"jeve_session": sid, "jeve_device": "x"}
+    base_url=BASE, timeout=60, cookies={"jeve_session": sid, "jeve_device": "x"}
 )
 
 r = c.get("/api/comparison")
