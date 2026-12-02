@@ -33,7 +33,10 @@ param(
     [string]$Branch = 'main'
 )
 
-$ErrorActionPreference = 'Stop'
+# 不能用 'Stop'：git / scp / ssh 都会往 stderr 写正常进度（"To https://..."、
+# 传输统计），PS 5.1 在 Stop 模式下把它当致命错误，脚本会中途断掉。
+# 改成 Continue，每个外部命令自己检查 $LASTEXITCODE。
+$ErrorActionPreference = 'Continue'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
 
