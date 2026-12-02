@@ -43,6 +43,7 @@ TASK_DEFS: tuple[TaskDef, ...] = (
     TaskDef("structures", "建筑", 3600),
     TaskDef("transactions", "钱包交易", 3600),
     TaskDef("skills", "技能", 3600),
+    TaskDef("skillqueue", "技能队列", 600),
     TaskDef("manufacturing_prices", "制造成本", 3600),
     TaskDef("loyalty", "忠诚点", 3600),
     TaskDef("npc_standing", "NPC 声望", 3600),
@@ -75,6 +76,8 @@ CHARACTER_CHAIN: tuple[str, ...] = (
     "journal",
     "market_orders",
     "contracts",
+    "skills",
+    "skillqueue",
     "names",
 )
 

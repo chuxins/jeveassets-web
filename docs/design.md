@@ -49,7 +49,9 @@ jEveAssets 是 EVE Online 的**离线资产/账务管理器**：通过官方 ESI
 
 **P1a（已完成，本文 §14）**：Fuzzwork 真实市价（一次请求 8 种模式）、5 星域降级链、全量刷新与陈旧清理、全局任务缓存表、串行调度器、ESI 错误预算协调器、作业崩溃恢复、全中文界面。**本阶段第一次让估值数字来自真实市场，而不是 SDE 兜底价。**
 
-**不做**（P1b/P1c 及以后）：其余 22 种 TaskType、Stockpile、Tracker、订单/合同/工业/采矿/技能页、制造 BOM、路线规划、筛选方案持久化、React 正式前端、多用户、旧库迁移器。
+**P1b / P1c / P1c-2（已完成，本文 §14bis–§14quinquies）**：资产快照与趋势、保存的筛选方案、钱包余额与流水、市场挂单、合同与物品明细、方向感知的合同估值、标签、自定义列、Alembic 迁移、服务端会话与设备隔离、跨角色对比、技能与训练队列、Windows→GitHub→服务器的部署链路。
+
+**不做**（明确决策，不是遗漏）：React 正式前端、Redis/RQ、多用户、Stockpile、Tracker 历史记录、路线规划。理由见 §16 路线图。
 
 ---
 
@@ -820,6 +822,189 @@ Y 轴按数据 min/max 自适应；所有值相等时把区间撑开一格，避
 
 ---
 
+## 14ter. 服务端会话与设备隔离
+
+### 14ter.1 为什么放弃签名 cookie
+
+原实现是 `sign_session({"uid": 2})`：无状态，签发不需要落库。代价是**收不回来**：
+
+- 换设备登录 → 旧 cookie 一直有效
+- 手机丢失 / 电脑被人用 → 只能等 14 天自己过期
+- cookie 泄露 → 无法主动作废
+
+改成服务端会话表 `user_sessions`，cookie 里只放一个 `secrets.token_urlsafe(32)`：
+
+```
+id            随机串（cookie 值）
+user_id       归属
+device_id     设备指纹（UA hash + 长期 jeve_device cookie）
+device_label  "Chrome / Windows"（UA 解析，给人看）
+ip / user_agent
+created_at / last_seen_at / revoked_at
+```
+
+`revoked_at` 非空 = 失效。踢设备就是写这个字段。
+
+### 14ter.2 设备绑定
+
+会话记 `device_id`，校验时会比对 cookie 里的 `jeve_device`（也签名）。所以
+**把 `jeve_session` 复制到另一台机器没用**——那台没有对应的 device cookie。
+
+一个有意放宽的点：**缺 device cookie 时放行**。因为用户清浏览器 cookie 后如果严格拒绝，
+会被莫名其妙锁在门外。代价是攻击者需要同时拿到两个 cookie，考虑到两者都 `httponly`
+且线上 HTTPS，可以接受。
+
+### 14ter.3 角色按设备隔离
+
+`characters.device_id` 记录「这个角色是在哪台设备上授权的」，`user_characters()`
+按当前设备过滤。
+
+**关键实现技巧**：`current_user` 把 device_id 挂在 `user` 对象上（临时属性，不入库）：
+
+```python
+user._device_id = session.device_id
+```
+
+这样 `user_characters(db, user)` 签名不变，**25 个调用点一行都不用改**。
+
+**抓取不受影响**：调度器和快照用 `all_user_characters()`，照旧抓全部角色。数据不会
+因为你不看它就变旧。
+
+### 14ter.4 三个踩过的坑
+
+**① 按「会话」踢会误伤**
+
+早期实现是「授权角色时 kick 掉该账号所有会话」。但会话是**账号级**的、可能承载多个角色
+——A 上授权 chuxins1，B 上正在用的 chuxins2 也被踢下线。
+
+正确做法：**根本不需要踢**。角色绑到 A 之后 B 就看不到 chuxins1 了，而 B 的会话还在、
+还能用它自己那台设备上的角色。独占由角色迁移保证，不是由会话撤销保证。
+
+**② 「连带认领」导致一次登录登了两个号**
+
+授权回调里曾经顺手把同账号所有「无主 / 失联」角色都认领到当前设备。
+结果授权 chuxins1 时 chuxins4 也跟着出现。
+
+改成：只设 `character.device_id = 当前设备`，别的一律不猜。
+
+**③ 绑到失联设备 = 角色永久不可见**
+
+`device_id` 指向一台再也不存在的设备（清 cookie、重装浏览器），角色就再也看不见了。
+认领逻辑要覆盖这种情况：`device_id` 为空，**或**指向一台从来没出现过的设备，都重新认领。
+但「见过但现在没活跃会话」的不认领——那只是那台设备暂时没开。
+
+### 14ter.5 登录后的 401 要带原因
+
+以前所有未登录都返回同一句话，用户被顶下线后莫名回到登录页。现在区分：
+
+| 原因 | 返回给前端 |
+|---|---|
+| `no_session` | 未登录或会话已失效 |
+| `revoked` | 账号已在其他设备登录，此设备已下线 |
+| `device_mismatch` | 会话与本设备不匹配，请重新登录 |
+
+---
+
+## 14quater. 合同
+
+### 14quater.1 表结构
+
+```
+contracts          contract_id, type, status, availability, price, reward,
+                   collateral, buyout, volume, issuer_id, issuer_corporation_id,
+                   assignee_id, acceptor_id, for_corporation,
+                   date_issued / date_expired / date_accepted / date_completed,
+                   days_to_complete, start_location_id, end_location_id, items_loaded
+
+contract_items     contract_id, record_id, type_id, quantity, is_included
+```
+
+`is_included=true` 是卖方交付的物品，`false` 是要求买方提供的——**只把前者计入价值**，
+后者不是我的成本。
+
+### 14quater.2 物品明细按需抓
+
+ESI 没有批量接口，一个合同一次请求。所以 `items_loaded` 标记是否抓过，
+`POST /api/contracts/load-items` 一次补 40 份，前端「补齐估值」按钮连续调用直到没有剩余。
+
+### 14quater.3 方向感知的盈亏
+
+**同一份合同，发布方和承接方的盈亏正好相反**：
+
+```python
+if role == "issuer":      # 我卖东西：拿 price，付出物品
+    net = price - items_value
+else:                     # 我买东西：付 price，得到物品
+    net = items_value - price
+```
+
+角色靠 `issuer_id` / `acceptor_id` 和角色自己的 ESI id 比对。
+
+**物值拿不到就不算**：没抓明细、物品全是 `is_included=false`、运输合同（本来没物品）
+——这几种 `net_gain` 是 `None`，界面显示 `—`。早期版本把它们当 0 算，
+一份 7.1 亿的运输合同显示成「亏 7.1 亿」。
+
+### 14quater.4 两个 ESI 字段陷阱
+
+**① `availability` 是 `personal` 不是 `private`**
+
+按 `private` 写映射表 → 120 条 `personal` 一条都命中不了，字段全部为 `None`。
+实际枚举：`public` / `personal` / `corporation` / `alliance`。
+
+**② 未接单时 `acceptor_id` 是 `0` 不是 `null`**
+
+```python
+if counterparty_id is None:    # ❌ 0 is None → False，整个分支进不来
+if not counterparty_id:        # ✅
+```
+
+这个尤其阴——从 API 返回的 JSON 上看字段存在、值是 `0`，不打印原始响应根本发现不了。
+
+### 14quater.5 「对方」列的正确含义
+
+「对方」= **相对于我** 的对手方，不是创建人：
+
+- 我是发布方 → 对方是接单人
+- 我是承接方 → 对方是发布人
+
+前端早期取 `issuer || acceptor`，自己发布的合同就显示成自己了。
+
+未接单时显示「发布给谁」（可用性）：公开发布 / 指定 · 某人 / 公司内部 / 联盟内部。
+
+---
+
+## 14quinquies. 技能与跨角色对比
+
+### 14quinquies.1 技能名不单独建表
+
+`skill_id` 就是技能书的 `type_id`，所以直接 join `item_types` 拿中英文名和分组，
+不维护第二份技能字典。
+
+```
+character_skills   skill_id, active_level, trained_level, skillpoints
+skill_queue        queue_position, skill_id, finished_level,
+                   start_date, finish_date, level_start_sp / level_end_sp
+```
+
+`active_level` vs `trained_level`：技能被剥离（clone / 药水）时两者不同，界面标 ⚠。
+
+**队列是整体替换**：改顺序、插队、清空都很常见，增量合并会留垃圾。
+
+### 14quinquies.2 跨角色对比
+
+一条聚合 SQL 算完所有角色的资产估值（不做 N+1），再批量查钱包 / 流水 / 合同 / 技能 / 挂单。
+
+每行给出：净值、资产、现金、**现金占比**、30 天净流、合同盈亏、技能点。
+
+**现金占比**是最有信息量的一个数：
+
+- 高（> 60%）= 在套现
+- 低（< 25%）= 在囤货
+
+口径和资产页同一套 `price_scalar`，不会出现两处数字不一致。只看**本设备可见**的角色。
+
+---
+
 ## 15. 测试策略
 
 | 层 | 内容 |
@@ -834,21 +1019,52 @@ Y 轴按数据 min/max 自适应；所有值相等时把区间撑开一格，避
 | 端到端（P1c） | Playwright：登录 → 更新 → 筛选 → 导出 |
 | 回归 | 保留上游做"对拍基准"：同一份数据双端算，差异清单化 |
 
-当前基线：单元 70 项 + 端到端 27 项 + 前端自检 10 项全绿。
+当前基线：**单元 122 项 + 前端自检 24 项**全绿（`python -m unittest discover -s tests -t .`
+与 `node scripts/check_frontend.js`）。
+
+单元测试按模块分：
+
+```
+test_filter.py            筛选表达式解析与编译
+test_valuation.py         估值纯函数（价格优先级、数量、体积）
+test_assets.py            资产树扁平化、容器折叠
+test_price.py             Fuzzwork 响应解析、星域降级
+test_snapshot.py          快照去重、变化对比、basis 降级
+test_wallet.py            流水统计、明细分页
+test_internal_transfer.py 内部转账按对手方判断（11 项）
+test_auth_scope.py        授权 scope 记账、失败任务重置（7 项）
+test_sessions.py          会话、设备 cookie、级联删除（16 项）
+test_device_scope.py      角色按设备可见（8 项）
+test_skills.py            技能点聚合、分组、队列时长（10 项）
+test_isolation.py         多角色数据隔离
+```
+
+前端自检不是快照测试：`scripts/check_frontend.js` 用 DOM stub **真跑 app.js**，
+断言渲染结果和点击后发出的请求参数。它挡过好几次「按钮点了没反应」
+「页面被透明遮罩盖住点不动」这类问题。
 
 ---
 
 ## 16. 路线图与风险
 
-| 阶段 | 内容 | 验收 | 估时 |
+| 阶段 | 内容 | 验收 | 状态 |
 |---|---|---|---|
-| **P0** | 骨架、schema、OAuth、BaseGetter、Assets/ItemTypes/Locations、估值、资产页、CSV、Mock、Docker | 浏览器可见全部资产与总估值，数字可对账 | ✅ 已完成 |
-| **P1a** | Fuzzwork 真实市价 8 模式、星域降级链、全量刷新、全局任务缓存、调度器、ESI 错误预算、作业崩溃恢复、全中文界面 | 数字来自真实市场；不点按钮也会自己更新 | ✅ 已完成（3.5 人日） |
-| **P1b** | 资产快照与历史曲线、分品类变化对比、保存的筛选方案 | 「涨了还是亏了」能回答 | ✅ 第一阶段完成 |
-| P1b-2 | 其余 22 种 TaskType（订单/合同/工业/采矿…）、标签、自定义列 | 对标上游核心功能 | 6–8 人日 |
-| P1c | React 18 + TanStack + ECharts、Alembic、Redis/RQ、多用户、jEveAssets 迁移器 | 对标上游 90% | 8–10 人日 |
-| P2 | 订单/合同/工业/采矿/技能页、制造 BOM、fitting 折算、Webhook、Parquet | 增量价值 | 10–14 人日 |
+| **P0** | 骨架、schema、OAuth、BaseGetter、Assets/ItemTypes/Locations、估值、资产页、CSV、Mock、Docker | 浏览器可见全部资产与总估值，数字可对账 | ✅ |
+| **P1a** | Fuzzwork 真实市价 8 模式、星域降级链、全量刷新、全局任务缓存、调度器、ESI 错误预算、作业崩溃恢复、全中文界面 | 数字来自真实市场；不点按钮也会自己更新 | ✅ |
+| **P1b** | 资产快照与历史曲线、分品类变化对比、保存的筛选方案 | 「涨了还是亏了」能回答 | ✅ |
+| **P1b-2** | 钱包余额 / 流水 / 挂单、合同 + 物品明细 + 方向感知估值、标签、自定义列 | 商人的钱看得见 | ✅ |
+| **P1c** | Alembic 迁移、服务端会话 + 设备隔离、部署链路 | schema 可演进、一台设备一套角色 | ✅ |
+| **P1c-2** | 跨角色对比、技能与训练队列 | 横向比较 + 角色成长 | ✅ |
+| P1d | 其余 19 种 TaskType（蓝图/工业/采矿/standings/邮件…） | 对标上游核心功能 | 6–8 人日 |
+| ~~P1c-React~~ | ~~React 18 + TanStack + ECharts~~ | **已决定不做**：2,386 行零构建 SPA 够用，引入构建链的收益撑不起维护成本 | ❌ |
+| ~~P1c-Redis~~ | ~~Redis / RQ~~ | **不做**：单进程线程 + 心跳恢复够用，加外部依赖只增加故障面 | ❌ |
+| ~~P1c-多用户~~ | ~~多用户~~ | **不在范围**：单操作者自建工具 | ❌ |
+| P2 | 蓝图 / 工业 / 采矿 / 技能页深化、制造 BOM、fitting 折算、Webhook | 增量价值 | 10–14 人日 |
 | P3 | 路线、套利扫描、现金流预测、移动端 | 增量价值 | 按需 |
+
+**为什么把 React / Redis / 多用户明确划掉**：这三项在原路线图里各占 3–4 人日，
+但它们解决的是「规模化」问题——而当前是单用户、6,500 条资产、5 个角色的规模。
+写进路线图是为了留下决策痕迹，避免半年后又把它们当成「待做」。真到需要时再开。
 
 | 风险 | 等级 | 应对 |
 |---|---|---|

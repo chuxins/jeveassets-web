@@ -82,6 +82,8 @@ from app.api.routes import characters as character_routes  # noqa: E402
 from app.api.routes import contracts as contract_routes  # noqa: E402
 from app.api.routes import meta as meta_routes  # noqa: E402
 from app.api.routes import prices as price_routes  # noqa: E402
+from app.api.routes import comparison as comparison_routes  # noqa: E402
+from app.api.routes import skills as skill_routes  # noqa: E402
 from app.api.routes import settings as setting_routes  # noqa: E402
 from app.api.routes import snapshots as snapshot_routes  # noqa: E402
 from app.api.routes import update as update_routes  # noqa: E402
@@ -99,6 +101,8 @@ app.include_router(view_routes.router)
 app.include_router(wallet_routes.router)
 app.include_router(contract_routes.router)
 app.include_router(setting_routes.router)
+app.include_router(skill_routes.router)
+app.include_router(comparison_routes.router)
 
 if settings.web_dir.exists():
     app.mount("/static", StaticFiles(directory=str(settings.web_dir)), name="static")

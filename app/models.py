@@ -321,6 +321,54 @@ class UserSession(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class CharacterSkill(Base):
+    """已训练的技能。
+
+    `skill_id` 就是技能书的 type_id，所以名字 / 分组能直接从 `item_types` 拿，
+    不用单独维护一张技能名表。
+    """
+
+    __tablename__ = "character_skills"
+    __table_args__ = (UniqueConstraint("character_id", "skill_id", name="uq_skill_char_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    character_id: Mapped[int] = mapped_column(
+        ForeignKey("characters.id", ondelete="CASCADE"), index=True
+    )
+    skill_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    # 实际生效等级 vs 已训练等级：技能被剥离（clone / 药水）时两者会不同
+    active_level: Mapped[int] = mapped_column(Integer, default=0)
+    trained_level: Mapped[int] = mapped_column(Integer, default=0)
+    skillpoints: Mapped[int] = mapped_column(BigInteger, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class SkillQueueItem(Base):
+    """技能训练队列。
+
+    `queue_position` 是 ESI 给的顺序号，从 0 开始；队列中途会变，
+    所以每次抓取都要整段替换而不是增量合并。
+    """
+
+    __tablename__ = "skill_queue"
+    __table_args__ = (
+        UniqueConstraint("character_id", "queue_position", name="uq_queue_char_pos"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    character_id: Mapped[int] = mapped_column(
+        ForeignKey("characters.id", ondelete="CASCADE"), index=True
+    )
+    queue_position: Mapped[int] = mapped_column(Integer, default=0)
+    skill_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    finished_level: Mapped[int] = mapped_column(Integer, default=0)
+    start_date: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    finish_date: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    level_start_sp: Mapped[int] = mapped_column(BigInteger, default=0)
+    level_end_sp: Mapped[int] = mapped_column(BigInteger, default=0)
+    training_start_sp: Mapped[int] = mapped_column(BigInteger, default=0)
+
+
 class EntityName(Base):
     """角色/公司/NPC 的 id → 名字缓存。
 

@@ -1,0 +1,91 @@
+name: CI
+
+# 只跑测试，不部署。
+# 部署是 Windows → 打包 → scp → 服务器（服务器连不上 GitHub，见 README）。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: 单元测试 + 前端自检
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: 单元测试
+        run: python -m unittest discover -s tests -t . -v 2>&1 | tail -60
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: 前端自检
+        run: node scripts/check_frontend.js
+
+      - name: 迁移文件语法检查
+        # 不连库，只确认所有 revision 能被 alembic 解析出来。
+        # 真跑 upgrade 需要数据库，那是部署时的事。
+        run: |
+          python -m alembic history > /dev/null
+          echo "迁移链完整"
+          python -m alembic heads
+
+  migrate:
+    name: 从空库跑迁移链
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: 空库 → upgrade head
+        env:
+          # 用临时库，不碰仓库里的 data/
+          DATABASE_URL: sqlite:///./ci-test.db
+          SECRET_KEY: ci-only-not-a-real-secret
+        run: |
+          python -m alembic upgrade head
+          python -m alembic check
+          python - <<'PY'
+          import sqlite3
+          conn = sqlite3.connect("ci-test.db")
+          tables = {r[0] for r in conn.execute(
+              "select name from sqlite_master where type='table'")}
+          need = {"characters", "assets", "wallet_journal", "contracts",
+                  "user_sessions", "character_skills", "skill_queue"}
+          missing = need - tables
+          assert not missing, f"迁移后缺表: {missing}"
+          print(f"迁移建出 {len(tables)} 张表")
+          conn.close()
+          PY

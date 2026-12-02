@@ -316,6 +316,86 @@ function fakeFetch(url) {
       ],
       meta: { count: 2, single_device: false },
     };
+  } else if (u.includes("/api/comparison")) {
+    body = {
+      data: [
+        {
+          character_id: 2,
+          name: "tester",
+          net_worth: 3e10,
+          asset_value: 1.2e10,
+          asset_count: 2000,
+          volume: 1e6,
+          wallet: 1.8e10,
+          has_wallet: true,
+          cash_ratio: 0.6,
+          flow_30d: 5e8,
+          contract_pnl: 1e8,
+          contract_valued: 30,
+          contract_active: 2,
+          skill_points: 50e6,
+          order_sell: 1e8,
+          order_buy: 0,
+          invalid: false,
+        },
+        {
+          character_id: 3,
+          name: "tester2",
+          net_worth: 1e10,
+          asset_value: 8e9,
+          asset_count: 800,
+          volume: 5e5,
+          wallet: 2e9,
+          has_wallet: true,
+          cash_ratio: 0.2,
+          flow_30d: -1e8,
+          contract_pnl: null,
+          contract_valued: 0,
+          contract_active: 0,
+          skill_points: 0,
+          order_sell: 0,
+          order_buy: 0,
+          invalid: false,
+        },
+      ],
+      ranked: [],
+      summary: {
+        count: 2,
+        net_worth: 4e10,
+        asset_value: 2e10,
+        wallet: 2e10,
+        contract_pnl: 1e8,
+        cash_ratio: 0.5,
+        top_share: 0.75,
+      },
+      meta: { mode: "sell_avg" },
+    };
+  } else if (u.includes("/api/skills/queue")) {
+    body = {
+      data: [
+        { character_id: 2, position: 0, skill_id: 3300, name: "飞船操控学", finished_level: 5, finish_date: "2026-12-10T00:00:00" },
+      ],
+      meta: { count: 1, seconds: 86400 * 3, finish: "2026-12-10T00:00:00" },
+    };
+  } else if (u.includes("/api/skills")) {
+    body = {
+      data: [
+        { character_id: 2, character: "tester", skill_id: 3300, name: "飞船操控学", group: "导航学", active_level: 5, trained_level: 5, skillpoints: 256000 },
+        { character_id: 2, character: "tester", skill_id: 3319, name: "CPU 管理", group: "工程学", active_level: 3, trained_level: 5, skillpoints: 80000 },
+      ],
+      meta: { total: 2, page: 1, page_size: 300 },
+      summary: {
+        total_sp: 336000,
+        skill_count: 2,
+        by_group: [
+          { group_id: 257, group: "导航学", skills: 1, sp: 256000 },
+          { group_id: 1218, group: "工程学", skills: 1, sp: 80000 },
+        ],
+        queue: [],
+        queue_seconds: 259200,
+        queue_finish: "2026-12-10T00:00:00",
+      },
+    };
   } else if (u.includes("/api/settings")) {
     body = { data: { hidden_columns: [] } };
   } else if (u.includes("/api/contracts/")) {
@@ -651,6 +731,27 @@ async function runChecks() {
     } else {
       checks.push(["设备面板打开", false, "btnDevices 没绑定"]);
     }
+  }
+
+  // 跨角色对比 + 技能面板
+  {
+    const cmp = store.get("compareBody");
+    const cmpRows = cmp && Array.isArray(cmp._children) ? cmp._children.length : 0;
+    checks.push(["对比表格", cmpRows === 2, `${cmpRows} 行`]);
+
+    const sk = store.get("skillBody");
+    const skRows = sk && Array.isArray(sk._children) ? sk._children.length : 0;
+    checks.push(["技能列表", skRows === 2, `${skRows} 行`]);
+
+    const skSum = store.get("skillSummary");
+    const sumHtml = skSum ? String(skSum.innerHTML || "") : "";
+    const hasSp = sumHtml.includes("总技能点");
+    checks.push(["技能概况", hasSp, hasSp ? "含总技能点" : "缺概况"]);
+
+    const groups = store.get("skillGroups");
+    const groupHtml = groups ? String(groups.innerHTML || "") : "";
+    const hasGroups = groupHtml.includes("skill-group");
+    checks.push(["技能分组", hasGroups, hasGroups ? "已渲染分组条" : "缺分组"]);
   }
 
   report(checks);

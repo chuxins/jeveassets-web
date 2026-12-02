@@ -34,6 +34,7 @@ from app.services.esi.getters.location_names import LocationNamesGetter
 from app.services.esi.getters.type_names import TypeNamesGetter
 from app.services.esi.getters.snapshot import SnapshotGetter
 from app.services.esi.getters.contracts import ContractsGetter
+from app.services.esi.getters.skills import SkillQueueGetter, SkillsGetter
 from app.services.esi.getters.wallet import JournalGetter, MarketOrdersGetter, WalletGetter
 
 log = logging.getLogger(__name__)
@@ -51,6 +52,8 @@ GETTERS: dict[str, BaseGetter] = {
     "journal": JournalGetter(),
     "market_orders": MarketOrdersGetter(),
     "contracts": ContractsGetter(),
+    "skills": SkillsGetter(),
+    "skillqueue": SkillQueueGetter(),
 }
 
 # 心跳超过这个时长没更新，视为进程已死

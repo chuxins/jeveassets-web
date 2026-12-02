@@ -83,6 +83,54 @@
       </div>
     </section>
 
+    <!-- 跨角色对比 -->
+    <section class="trend" id="comparePanel" hidden>
+      <div class="trend-head">
+        <h3>角色对比</h3>
+        <span class="hint small" id="compareHint"></span>
+      </div>
+      <div class="contract-summary" id="compareSummary"></div>
+      <div class="contract-list">
+        <table class="journal-table">
+          <thead>
+            <tr>
+              <th>#</th><th>角色</th>
+              <th class="num">净值</th><th class="num">资产</th><th class="num">现金</th>
+              <th class="num">现金占比</th><th class="num">30 天净流</th>
+              <th class="num">合同盈亏</th><th class="num">技能点</th>
+            </tr>
+          </thead>
+          <tbody id="compareBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 技能 -->
+    <section class="trend" id="skillPanel" hidden>
+      <div class="trend-head">
+        <h3>技能</h3>
+        <select id="skillCharacter" class="control small" title="看哪个角色"></select>
+        <button id="btnSkillQueue" class="btn ghost small" title="训练队列">队列</button>
+      </div>
+      <div class="contract-summary" id="skillSummary"></div>
+      <div class="skill-groups" id="skillGroups"></div>
+      <div class="contract-list">
+        <table class="journal-table">
+          <thead>
+            <tr>
+              <th>技能</th><th>分组</th>
+              <th class="num">等级</th><th class="num">技能点</th>
+            </tr>
+          </thead>
+          <tbody id="skillBody"></tbody>
+        </table>
+        <div class="journal-empty" id="skillEmpty" hidden>
+          还没有技能数据。技能需要 <code>esi-skills.read_skills.v1</code> 权限，
+          老角色要重新「＋ 添加角色」授权一次。
+        </div>
+      </div>
+    </section>
+
     <!-- 合同 -->
     <section class="trend" id="contractPanel" hidden>
       <div class="trend-head">

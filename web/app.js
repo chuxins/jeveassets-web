@@ -27,6 +27,7 @@ const state = {
   health: {},
   charRows: [],
   contractFilter: "active",
+  skillCharacter: "",
   loading: false,
 };
 
@@ -681,6 +682,8 @@ async function refresh() {
       loadWallet(),
       loadCharacterCards(),
       loadContracts(),
+      loadComparison(),
+      loadSkills(),
     ]);
     const failed = results.find((r) => r.status === "rejected");
     if (failed) throw failed.reason;
@@ -1260,6 +1263,154 @@ async function deleteCharacter(characterId, name) {
   }
 }
 
+// ---------- 跨角色对比 ----------
+async function loadComparison() {
+  const panel = $("comparePanel");
+  let body;
+  try {
+    body = await api(`/api/comparison?mode=${encodeURIComponent(state.mode || "sell_avg")}`);
+  } catch (_) {
+    panel.hidden = true;
+    return;
+  }
+  const rows = body.data || [];
+  const sum = body.summary || {};
+  if (rows.length < 2) {
+    panel.hidden = true; // 单角色没什么可比的
+    return;
+  }
+  panel.hidden = false;
+
+  $("compareSummary").innerHTML = `
+    <div class="ws-item"><span>角色</span><strong>${fmtInt(sum.count || 0)} 个</strong></div>
+    <div class="ws-item"><span>合计净值</span><strong>${fmtNum(sum.net_worth || 0)}</strong></div>
+    <div class="ws-item"><span>现金占比</span><strong>${sum.cash_ratio == null ? "—" : (sum.cash_ratio * 100).toFixed(1) + "%"}</strong></div>
+    <div class="ws-item"><span>最大号占</span><strong>${sum.top_share == null ? "—" : (sum.top_share * 100).toFixed(1) + "%"}</strong></div>
+    <div class="ws-item"><span>合同盈亏</span><strong class="${(sum.contract_pnl || 0) >= 0 ? "cc-win" : "cc-lose"}">${fmtNum(sum.contract_pnl || 0)}</strong></div>
+  `;
+  $("compareHint").textContent = "只看本设备可见的角色";
+
+  const tbody = $("compareBody");
+  tbody.innerHTML = "";
+  rows.forEach((r, i) => {
+    const tr = document.createElement("tr");
+    // 现金占比高 = 在套现，低 = 在囤货；用颜色提示一眼能看出分布
+    const ratio = r.cash_ratio;
+    const ratioCls = ratio == null ? "" : ratio > 0.6 ? "cc-win" : ratio < 0.25 ? "cc-lose" : "";
+    tr.innerHTML = `
+      <td class="mono">${i + 1}</td>
+      <td>${escapeHtml(r.name)}${r.invalid ? ` <span class="muted">未授权</span>` : ""}</td>
+      <td class="num">${fmtNum(r.net_worth)}</td>
+      <td class="num">${fmtNum(r.asset_value)}</td>
+      <td class="num">${r.has_wallet ? fmtNum(r.wallet) : `<span class="muted">未授权</span>`}</td>
+      <td class="num ${ratioCls}">${ratio == null ? "—" : (ratio * 100).toFixed(0) + "%"}</td>
+      <td class="num ${r.flow_30d >= 0 ? "cc-win" : "cc-lose"}">${fmtNum(r.flow_30d)}</td>
+      <td class="num">${
+        r.contract_pnl == null
+          ? `<span class="muted">—</span>`
+          : `<span class="${r.contract_pnl >= 0 ? "cc-win" : "cc-lose"}">${fmtNum(r.contract_pnl)}</span>`
+      }</td>
+      <td class="num">${r.skill_points ? fmtInt(r.skill_points) : `<span class="muted">—</span>`}</td>`;
+    tbody.appendChild(tr);
+  });
+}
+
+// ---------- 技能 ----------
+async function loadSkills() {
+  const panel = $("skillPanel");
+  const params = new URLSearchParams({ page_size: "300" });
+  if (state.skillCharacter) params.set("character_id", state.skillCharacter);
+
+  let body;
+  try {
+    body = await api("/api/skills?" + params.toString());
+  } catch (_) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+
+  const sum = body.summary || {};
+  const groups = sum.by_group || [];
+  $("skillSummary").innerHTML = `
+    <div class="ws-item"><span>已训练</span><strong>${fmtInt(sum.skill_count || 0)} 项</strong></div>
+    <div class="ws-item"><span>总技能点</span><strong>${fmtInt(sum.total_sp || 0)}</strong></div>
+    ${
+      sum.queue_seconds
+        ? `<div class="ws-item"><span>队列剩余</span><strong>${fmtDuration(sum.queue_seconds)}</strong></div>`
+        : `<div class="ws-item"><span>队列</span><strong class="muted">空</strong></div>`
+    }
+  `;
+
+  $("skillGroups").innerHTML = groups
+    .slice(0, 10)
+    .map((g) => {
+      const pct = sum.total_sp ? (g.sp / sum.total_sp) * 100 : 0;
+      return `<div class="skill-group" title="${escapeHtml(g.group)}：${fmtInt(g.sp)} SP">
+        <span>${escapeHtml(truncate(g.group, 14))}</span>
+        <b>${fmtInt(g.sp)}</b>
+        <i><em style="width:${Math.max(2, pct)}%"></em></i>
+      </div>`;
+    })
+    .join("");
+
+  const rows = body.data || [];
+  const tbody = $("skillBody");
+  tbody.innerHTML = "";
+  $("skillEmpty").hidden = rows.length > 0;
+  for (const s of rows) {
+    const tr = document.createElement("tr");
+    // 实际等级低于已训练等级 = 技能被剥离/没吃，标出来
+    const gap = s.trained_level !== s.active_level;
+    tr.innerHTML = `
+      <td>${escapeHtml(s.name)}</td>
+      <td class="muted">${escapeHtml(s.group)}</td>
+      <td class="num">${s.active_level}${gap ? ` <span class="cc-warn" title="已训练 ${s.trained_level}">⚠</span>` : ""}</td>
+      <td class="num">${fmtInt(s.skillpoints)}</td>`;
+    tbody.appendChild(tr);
+  }
+}
+
+/** 「3 天 4 小时」这种时长，比秒数好读。 */
+function fmtDuration(seconds) {
+  if (!seconds || seconds < 60) return `${Math.max(0, Math.round(seconds || 0))} 秒`;
+  const d = Math.floor(seconds / 86400);
+  const h = Math.floor((seconds % 86400) / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  if (d) return `${d} 天 ${h} 小时`;
+  if (h) return `${h} 小时 ${m} 分`;
+  return `${m} 分`;
+}
+
+async function showSkillQueue() {
+  const params = new URLSearchParams();
+  if (state.skillCharacter) params.set("character_id", state.skillCharacter);
+  const body = await api("/api/skills/queue?" + params.toString());
+  const rows = body.data || [];
+  const meta = body.meta || {};
+  const list = rows.length
+    ? `<table class="journal-table">
+         <thead><tr><th>#</th><th>技能</th><th class="num">目标等级</th><th>完成时间</th></tr></thead>
+         <tbody>${rows
+           .map(
+             (r) => `<tr>
+               <td class="mono">${r.position + 1}</td>
+               <td>${escapeHtml(r.name)}</td>
+               <td class="num">${r.finished_level}</td>
+               <td class="mono">${String(r.finish_date || "").replace("T", " ").slice(5, 16)}</td>
+             </tr>`
+           )
+           .join("")}</tbody>
+       </table>`
+    : `<p class="modal-note">训练队列是空的。</p>`;
+  await showModal({
+    title: `训练队列（${rows.length}）`,
+    html: `${meta.seconds ? `<p class="modal-note">全部练完还要 ${fmtDuration(meta.seconds)}</p>` : ""}${list}`,
+    confirmText: "关闭",
+    cancelText: "",
+  });
+}
+
 /** 合同面板：进行中优先，押金和即将到期单独拎出来。 */
 async function loadContracts() {
   const panel = $("contractPanel");
@@ -1661,6 +1812,21 @@ function bind() {
     el.addEventListener(event, handler);
   };
 
+  // 技能面板的角色下拉：和顶部 ownerSelect 用同一批数据
+  const skillSel = $("skillCharacter");
+  if (skillSel) {
+    skillSel.innerHTML =
+      `<option value="">全部角色</option>` +
+      (state.me?.characters || [])
+        .map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`)
+        .join("");
+    skillSel.value = state.skillCharacter || "";
+    skillSel.onchange = () => {
+      state.skillCharacter = skillSel.value;
+      loadSkills().catch((err) => pushLog("error", String(err.message || err)));
+    };
+  }
+
   on("btnDevices", "click", () =>
     openDevices().catch((err) => pushLog("error", String(err.message || err)))
   );
@@ -1784,6 +1950,10 @@ function bind() {
       loadContracts().catch((err) => pushLog("error", String(err.message || err)));
     });
   }
+  on("btnSkillQueue", "click", () =>
+    showSkillQueue().catch((err) => pushLog("error", String(err.message || err)))
+  );
+
   on("btnContractValuate", "click", async (e) => {
     const btn = e.currentTarget;
     btn.disabled = true;

@@ -1,0 +1,218 @@
+"""技能：已训练技能 + 训练队列。
+
+ESI 的两个端点：
+    GET /characters/{id}/skills/        → 每项技能的等级和技能点
+    GET /characters/{id}/skillqueue/    → 训练队列
+
+技能名的来源：`skill_id` 就是技能书的 `type_id`，直接 join `item_types` 拿中英文名，
+不单独维护技能表。
+"""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session
+
+from app.db import utcnow
+from app.models import Character, CharacterSkill, ItemType, SkillQueueItem
+from app.services.esi.base_getter import BaseGetter
+from app.services.esi.client import EsiClient
+from app.services.upsert import upsert
+
+SKILL_FIELDS = ("active_level", "trained_level", "skillpoints", "updated_at")
+
+
+def _parse_time(raw: Any) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+class SkillsGetter(BaseGetter):
+    task = "skills"
+    default_ttl = 3600
+
+    def fetch(self, client: EsiClient, character: Character) -> Any:
+        return client.get(f"/characters/{character.character_id}/skills/")
+
+    def convert(self, payload: Any, character: Character) -> list[dict[str, Any]]:
+        if not isinstance(payload, dict):
+            return []
+        # 顶层有个 total_sp，但技能点可以从每项求和，不单独存
+        rows: list[dict[str, Any]] = []
+        for item in payload.get("skills") or []:
+            if not isinstance(item, dict) or "skill_id" not in item:
+                continue
+            rows.append(
+                {
+                    "character_id": character.id,
+                    "skill_id": int(item["skill_id"]),
+                    "active_level": int(item.get("active_skill_level") or 0),
+                    "trained_level": int(item.get("trained_skill_level") or 0),
+                    "skillpoints": int(item.get("skillpoints_in_skill") or 0),
+                    "updated_at": utcnow(),
+                }
+            )
+        return rows
+
+    def persist(self, db: Session, character: Character, rows: list[dict[str, Any]]) -> int:
+        if not rows:
+            db.execute(delete(CharacterSkill).where(CharacterSkill.character_id == character.id))
+            db.commit()
+            return 0
+        written = upsert(
+            db,
+            CharacterSkill,
+            rows,
+            index_elements=["character_id", "skill_id"],
+            update_fields=list(SKILL_FIELDS),
+        )
+        # 技能不会凭空消失，但重制/退款可能有；按本次结果对齐
+        keep = {row["skill_id"] for row in rows}
+        existing = {
+            sid
+            for (sid,) in db.execute(
+                select(CharacterSkill.skill_id).where(CharacterSkill.character_id == character.id)
+            )
+        }
+        stale = existing - keep
+        if stale:
+            db.execute(
+                delete(CharacterSkill).where(
+                    CharacterSkill.character_id == character.id,
+                    CharacterSkill.skill_id.in_(list(stale)),
+                )
+            )
+        db.commit()
+        return written
+
+
+class SkillQueueGetter(BaseGetter):
+    task = "skillqueue"
+    default_ttl = 600
+
+    def fetch(self, client: EsiClient, character: Character) -> Any:
+        return client.get(f"/characters/{character.character_id}/skillqueue/")
+
+    def convert(self, payload: Any, character: Character) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for idx, item in enumerate(payload or []):
+            if not isinstance(item, dict) or "skill_id" not in item:
+                continue
+            rows.append(
+                {
+                    "character_id": character.id,
+                    "queue_position": int(item.get("queue_position", idx)),
+                    "skill_id": int(item["skill_id"]),
+                    "finished_level": int(item.get("finished_level") or 0),
+                    "start_date": _parse_time(item.get("start_date")),
+                    "finish_date": _parse_time(item.get("finish_date")),
+                    "level_start_sp": int(item.get("level_start_sp") or 0),
+                    "level_end_sp": int(item.get("level_end_sp") or 0),
+                    "training_start_sp": int(item.get("training_start_sp") or 0),
+                }
+            )
+        return rows
+
+    def persist(self, db: Session, character: Character, rows: list[dict[str, Any]]) -> int:
+        # 队列是整体替换的：改顺序、插队、清空都很常见，增量合并会留垃圾
+        db.execute(delete(SkillQueueItem).where(SkillQueueItem.character_id == character.id))
+        for row in rows:
+            db.add(SkillQueueItem(**row))
+        db.commit()
+        return len(rows)
+
+
+def skills_summary(db: Session, character_ids: list[int]) -> dict[str, Any]:
+    """技能概况：总技能点、技能数、分组分布、队列剩余时间。"""
+    if not character_ids:
+        return {
+            "total_sp": 0,
+            "skill_count": 0,
+            "by_group": [],
+            "queue": [],
+            "queue_seconds": 0,
+            "queue_finish": None,
+        }
+
+    total_sp = int(
+        db.scalar(
+            select(func.coalesce(func.sum(CharacterSkill.skillpoints), 0)).where(
+                CharacterSkill.character_id.in_(character_ids)
+            )
+        )
+        or 0
+    )
+    skill_count = int(
+        db.scalar(
+            select(func.count()).select_from(CharacterSkill).where(
+                CharacterSkill.character_id.in_(character_ids)
+            )
+        )
+        or 0
+    )
+
+    # 按技能组聚合（技能组来自 item_types.group_name_zh）
+    group_rows = db.execute(
+        select(
+            ItemType.group_id,
+            func.coalesce(ItemType.group_name_zh, ItemType.group_name).label("group_name"),
+            func.count().label("skills"),
+            func.coalesce(func.sum(CharacterSkill.skillpoints), 0).label("sp"),
+        )
+        .select_from(CharacterSkill)
+        .join(ItemType, ItemType.type_id == CharacterSkill.skill_id, isouter=True)
+        .where(CharacterSkill.character_id.in_(character_ids))
+        .group_by(ItemType.group_id, ItemType.group_name_zh, ItemType.group_name)
+        .order_by(func.coalesce(func.sum(CharacterSkill.skillpoints), 0).desc())
+    ).all()
+    by_group = [
+        {
+            "group_id": gid,
+            "group": gname or "未知分组",
+            "skills": int(skills),
+            "sp": int(sp),
+        }
+        for gid, gname, skills, sp in group_rows
+    ]
+
+    # 队列：按位置排，算总时长
+    queue_rows = db.execute(
+        select(SkillQueueItem)
+        .where(SkillQueueItem.character_id.in_(character_ids))
+        .order_by(SkillQueueItem.character_id, SkillQueueItem.queue_position)
+    ).scalars()
+    queue = []
+    finish: datetime | None = None
+    now = utcnow()
+    for item in queue_rows:
+        if item.finish_date and (finish is None or item.finish_date > finish):
+            finish = item.finish_date
+        queue.append(
+            {
+                "character_id": item.character_id,
+                "position": item.queue_position,
+                "skill_id": item.skill_id,
+                "finished_level": item.finished_level,
+                "start_date": item.start_date,
+                "finish_date": item.finish_date,
+            }
+        )
+
+    queue_seconds = int((finish - now).total_seconds()) if finish else 0
+    return {
+        "total_sp": total_sp,
+        "skill_count": skill_count,
+        "by_group": by_group,
+        "queue": queue,
+        "queue_seconds": max(0, queue_seconds),
+        "queue_finish": finish,
+    }
+
+
+__all__ = ["SkillQueueGetter", "SkillsGetter", "skills_summary"]
