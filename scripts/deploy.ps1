@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Windows 开发机 → GitHub → 服务器 的一键部署。
 
