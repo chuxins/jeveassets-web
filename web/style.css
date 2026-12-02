@@ -609,6 +609,8 @@ tr.expanded-child td { background: rgba(255, 255, 255, 0.015); }
   font-size: 10px;
 }
 .journal-table .muted { color: var(--muted); }
+/* 未接单的合同：显示的是「发布给谁」，用淡色区分于真实对手方 */
+.audience { color: var(--muted); font-style: italic; }
 
 /* ---------- 标签 ---------- */
 .tags-cell {

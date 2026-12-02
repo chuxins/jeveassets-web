@@ -335,12 +335,15 @@ function fakeFetch(url) {
           type_label: "物品交易",
           status: "outstanding",
           status_label: "待接单",
+          availability: "personal",
           price: 1.2e8,
           collateral: 0,
           issuer: "tester",
           acceptor: "counterparty-name",
           counterparty: "counterparty-name", // 我是承接方 → 对方是发布人
           counterparty_missing: false,
+          audience: null,
+          audience_detail: null,
           date_issued: "2026-12-01T10:00:00",
           date_expired: "2026-12-05T10:00:00",
           active: true,
@@ -348,6 +351,31 @@ function fakeFetch(url) {
           items_value: 1.5e8,
           role: "acceptor",
           net_gain: 3e7,
+        },
+        {
+          // 自己发布、还没人接单 → 对方为空，改为显示「发布给谁」
+          contract_id: 245678902,
+          character_id: 2,
+          type: "item_exchange",
+          type_label: "物品交易",
+          status: "outstanding",
+          status_label: "待接单",
+          availability: "public",
+          price: 5e7,
+          collateral: 0,
+          issuer: "tester",
+          acceptor: null,
+          counterparty: null,
+          counterparty_missing: false,
+          audience: "公开发布",
+          audience_detail: null,
+          date_issued: "2026-12-01T10:00:00",
+          date_expired: "2026-12-10T10:00:00",
+          active: true,
+          items_loaded: false,
+          items_value: null,
+          role: "issuer",
+          net_gain: null,
         },
       ],
       meta: { total: 1, page: 1, page_size: 100 },
@@ -576,7 +604,7 @@ async function runChecks() {
     const body = store.get("contractBody");
     // 用子元素个数判断行数——stub 的 innerHTML 是近似拼接，tr 的外层标签不会出现在里面
     const rowCount = body && Array.isArray(body._children) ? body._children.length : 0;
-    checks.push(["合同列表", rowCount === 1, `${rowCount} 行`]);
+    checks.push(["合同列表", rowCount === 2, `${rowCount} 行（1 条已接单 + 1 条公开待接）`]);
     const summary = store.get("contractSummary");
     const hasSummary = summary && String(summary.innerHTML || "").includes("押金占用");
     checks.push(["合同概况", Boolean(hasSummary), hasSummary ? "含押金占用" : "缺概况"]);
@@ -588,6 +616,9 @@ async function runChecks() {
     const hasParty =
       bodyHtml.includes("counterparty-name") && !bodyHtml.includes(">tester<");
     checks.push(["合同对方列", hasParty, hasParty ? "显示对手方而非创建人" : "还在显示创建人"]);
+    // 未接单的合同应显示「发布给谁」
+    const hasAudience = bodyHtml.includes("公开发布");
+    checks.push(["未接单显示范围", hasAudience, hasAudience ? "显示「公开发布」" : "缺 audience"]);
   }
 
 // 标签列 + 列设置按钮

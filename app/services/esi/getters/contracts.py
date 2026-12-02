@@ -67,6 +67,22 @@ CONTRACT_STATUS_ZH = {
     "reversed": "已撤销",
 }
 
+# 合同的「可用性」：谁有权接这份合同。
+# 自己发布但还没人接单时，「对方」不适用——这时候该显示的是「发布给谁」。
+#
+# ESI 实际返回的枚举是 `personal`（不是 `private`），早先按 private 写导致全部匹配不上。
+# 两个都留着：万一哪天 EVE 改了，或者老数据里存过别的写法。
+CONTRACT_AVAILABILITY_ZH = {
+    "public": "公开发布",
+    "personal": "指定",
+    "private": "指定",
+    "corporation": "公司内部",
+    "alliance": "联盟内部",
+}
+
+# 这些可用性下，`assignee_id` 才指向具体某个人
+AVAILABILITY_TARGETED = frozenset({"personal", "private"})
+
 
 def _parse_time(raw: Any) -> datetime | None:
     if not raw:
@@ -253,6 +269,8 @@ def contracts_summary(db: Session, character_ids: list[int]) -> dict[str, Any]:
 
 __all__ = [
     "ACTIVE_STATUSES",
+    "AVAILABILITY_TARGETED",
+    "CONTRACT_AVAILABILITY_ZH",
     "CONTRACT_STATUS_ZH",
     "CONTRACT_TYPE_ZH",
     "ContractsGetter",

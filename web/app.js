@@ -1343,12 +1343,17 @@ async function loadContracts() {
       <td class="num">${fmtNum(r.price)}</td>
       <td class="num">${valueCell}</td>
       <td class="num">${pnl}</td>
-      <td class="party" title="${r.issuer ? `发布人：${escapeHtml(r.issuer)}` : ""}${r.acceptor ? `　接单人：${escapeHtml(r.acceptor)}` : ""}">${
+      <td class="party" title="${r.issuer ? `发布人：${escapeHtml(r.issuer)}` : ""}${r.acceptor ? `　接单人：${escapeHtml(r.acceptor)}` : ""}${r.audience ? `　范围：${escapeHtml(r.audience)}${r.audience_detail ? " " + escapeHtml(r.audience_detail) : ""}` : ""}">${
         r.counterparty
           ? escapeHtml(r.counterparty)
           : r.counterparty_missing
             ? `<span class="muted">未知</span>`
-            : `<span class="muted">—</span>`
+            : r.audience
+              ? // 还没人接单：显示「发布给谁」，公开就是「公开」
+                `<span class="audience">${escapeHtml(r.audience)}${
+                  r.audience_detail ? ` · ${escapeHtml(r.audience_detail)}` : ""
+                }</span>`
+              : `<span class="muted">—</span>`
       }</td>
       <td class="mono">${when}</td>
       <td><button class="btn ghost tiny" data-items="${r.contract_id}">查看</button></td>`;

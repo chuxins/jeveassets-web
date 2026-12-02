@@ -13,6 +13,8 @@ from app.db import get_db
 from app.models import Contract, ContractItem, EntityName, ItemType, User
 from app.services.esi.getters.contracts import (
     ACTIVE_STATUSES,
+    AVAILABILITY_TARGETED,
+    CONTRACT_AVAILABILITY_ZH,
     CONTRACT_STATUS_ZH,
     CONTRACT_TYPE_ZH,
     contracts_summary,
@@ -181,7 +183,24 @@ def list_contracts(
             # 认不出自己的角色（数据异常）→ 退回发布人，至少是个明确的名字
             counterparty_id = c.issuer_id
         counterparty = names.get(counterparty_id) if counterparty_id else None
-        # 自己发布还没人接单时，对手方确实是空的——交给前端显示 「—」
+        # 自己发布还没人接单时，对手方确实是空的——这时候该显示的是
+        # 「发布给谁」（可用性），而不是一个空横线。
+        # public → 公开；personal → 指定给 assignee；corporation/alliance → 内部范围。
+        #
+        # 注意用 `not counterparty_id` 而不是 `is None`：ESI 在合同没人接单时
+        # 返回的 `acceptor_id` 是 **0** 而不是 null，`0 is None` 为 False，
+        # 那样整个分支都进不来。
+        audience = None
+        audience_detail = None
+        if not counterparty_id:
+            raw_avail = (c.availability or "").strip()
+            if raw_avail:
+                audience = CONTRACT_AVAILABILITY_ZH.get(raw_avail, raw_avail)
+                if raw_avail in AVAILABILITY_TARGETED and c.assignee_id:
+                    # 指定合同：assignee_id 就是发布对象
+                    target = names.get(c.assignee_id)
+                    audience_detail = target or f"#{c.assignee_id}"
+        # 名字解析不出来（EntityName 缺记录）时单独标一下，和「没人接单」区分开
         counterparty_missing = bool(counterparty_id) and counterparty is None
 
         # 盈亏方向：发布方拿到 price，承接方付出 price。
@@ -209,6 +228,9 @@ def list_contracts(
                 # 相对于我的对手方（前端「对方」列用这个）
                 "counterparty": counterparty,
                 "counterparty_missing": counterparty_missing,
+                # 未接单时的「发布给谁」：公开 / 指定给某人 / 公司或联盟内部
+                "audience": audience,
+                "audience_detail": audience_detail,
                 "for_corporation": c.for_corporation,
                 "date_issued": c.date_issued,
                 "date_expired": c.date_expired,
