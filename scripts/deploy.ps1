@@ -3,28 +3,30 @@
   Windows 开发机 → GitHub → 服务器 的一键部署。
 
 .DESCRIPTION
-  依次做三件事：
-    1. 检查工作区有没有未提交的改动（有就拦下来，除非 -Force）
-    2. push 到 GitHub（自动绕开失效的 127.0.0.1 代理）
-    3. SSH 到服务器执行 deploy.sh（拉取 + 装依赖 + 迁移 + 重启 + 健康检查）
+  链路：本地提交 → push 到 GitHub（备份/协作）→ git archive 打包 →
+        scp 送到服务器 → 服务器解压 + 迁移 + 重启 + 健康检查。
+
+  为什么不是服务器直接 git pull：这台服务器连不上 github.com
+  （DNS 能解析，但 TCP 443 握手超时，属于网络层阻断）。所以传输走 scp，
+  GitHub 只作为代码备份与协作源。
 
 .EXAMPLE
-  .\scripts\deploy.ps1
-  # 本地已提交、只想推到服务器（不 push）
-
-  .\scripts\deploy.ps1 -SkipPush
+  .\scripts\deploy.ps1                  # 提交 → push → 打包 → 部署
 
 .EXAMPLE
-  # 先看看服务器上会拉到哪些变更，不动服务
-  .\scripts\deploy.ps1 -Check
+  .\scripts\deploy.ps1 -SkipPush        # 本地已提交，只部署不 push
+
+.EXAMPLE
+  .\scripts\deploy.ps1 -Message "fix: xxx"
+  # 有未提交改动时自动 commit（不 push 别的）
 
 .NOTES
-  服务器上第一次用要跑一次 scripts/adopt-git.sh 把目录交给 git 管。
+  服务器侧的接收脚本是仓库根目录的 deploy.sh。
 #>
 [CmdletBinding()]
 param(
     [switch]$SkipPush,
-    [switch]$Check,
+    [string]$Message,
     [switch]$Force,
     [string]$Server = 'root@47.108.149.69',
     [string]$KeyPath = "$env:USERPROFILE\.ssh\eve-isk-deploy",
@@ -34,78 +36,102 @@ param(
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
-try {
-    function Write-Step($msg) { Write-Host "[deploy] $msg" -ForegroundColor Cyan }
-    function Write-Warn($msg) { Write-Host "[deploy] $msg" -ForegroundColor Yellow }
-    function Write-Fail($msg) { Write-Host "[deploy] $msg" -ForegroundColor Red }
 
-    # ---- 1. 工作区状态 ----
+$stamp = Get-Date -Format 'HH:mm:ss'
+function Step($m) { Write-Host "[$stamp] [deploy] $m" -ForegroundColor Cyan }
+function Warn($m) { Write-Host "[$stamp] [deploy] $m" -ForegroundColor Yellow }
+function Fail($m) { Write-Host "[$stamp] [deploy] $m" -ForegroundColor Red }
+
+try {
+    # ---- 1. 工作区 ----
     $dirty = git status --porcelain
     if ($dirty) {
-        if (-not $Force) {
-            Write-Fail "工作区有未提交的改动，先 commit 再部署（或用 -Force 忽略）"
+        if ($Message) {
+            Step "有未提交改动，按 -Message 提交"
+            git add -A
+            git -c user.name='jeve-web' -c user.email='dev@eve-toolsbot.com' commit -q -m $Message
+            Step "已提交：$Message"
+            $dirty = git status --porcelain
+        }
+        elseif (-not $Force) {
+            Fail "工作区有未提交的改动，先 commit 再部署（或用 -Message / -Force）"
             $dirty | Select-Object -First 10 | ForEach-Object { Write-Host "    $_" }
             exit 1
         }
-        Write-Warn "工作区有未提交改动，按 -Force 继续（这些改动不会被部署）"
     }
 
-    $head = git log -1 --format='%h %s'
-    Write-Step "本地版本 $head"
+    $sha = (git rev-parse --short HEAD).Trim()
+    $subject = (git log -1 --format='%s').Trim()
+    Step "本地版本 $sha  $subject"
 
-    # ---- 2. push ----
+    # ---- 2. push 到 GitHub ----
     if (-not $SkipPush) {
-        Write-Step "推送到 GitHub ..."
-
-        # 这台机器的全局 git 配了 http://127.0.0.1:7877 代理，但那个代理
-        # 不转发 HTTPS 隧道（报 "Could not connect to server"）。
-        # 用 -c 临时清空，不改用户的全局配置。
+        Step "推送到 GitHub ..."
         $env:GIT_TERMINAL_PROMPT = '0'
         $env:GCM_INTERACTIVE = 'never'
-
-        $pushOut = git -c http.proxy= -c https.proxy= push origin $Branch 2>&1
-        $pushCode = $LASTEXITCODE
-        $pushOut | Where-Object { $_ } | ForEach-Object { Write-Host "    $_" }
-
-        if ($pushCode -ne 0) {
-            Write-Fail "push 失败（exit=$pushCode）"
+        # 全局配了 127.0.0.1:7877 代理但不转发 HTTPS 隧道，用 -c 临时清空
+        $out = git -c http.proxy= -c https.proxy= push origin $Branch 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            $out | ForEach-Object { Write-Host "    $_" }
+            Fail "push 失败"
             exit 1
         }
-        Write-Step "push 完成"
+        $out | Where-Object { $_ -match 'main ->|Everything up-to-date' } | ForEach-Object { Write-Host "    $_" }
+        Step "push 完成"
     }
     else {
-        Write-Step "跳过 push（-SkipPush）"
+        Step "跳过 push（-SkipPush）"
     }
 
-    # ---- 3. 服务器 ----
-    $sshArgs = @('-i', $KeyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', $Server)
+    # ---- 3. 打包 ----
+    $tarball = Join-Path $env:TEMP 'jeve-web.tar.gz'
+    if (Test-Path $tarball) { Remove-Item $tarball -Force }
+    git archive --format=tar.gz -o $tarball HEAD
+    if ($LASTEXITCODE -ne 0) { Fail "git archive 失败"; exit 1 }
+    $size = [math]::Round((Get-Item $tarball).Length / 1KB, 1)
 
-    Write-Step "触发服务器部署 $(if ($Check) { '（只检查）' } else { '' })"
-    $remoteCmd = if ($Check) { 'bash /srv/jeve-web/deploy.sh --check' } else { 'bash /srv/jeve-web/deploy.sh' }
+    # 包里绝不能有 .env / data/
+    $bad = git ls-tree -r --name-only HEAD | Where-Object { $_ -match '^\.env$|^data/' }
+    if ($bad) { Fail "包里混进了敏感文件：$($bad -join ', ')"; exit 1 }
 
-    $sshOut = & ssh @sshArgs $remoteCmd 2>&1
-    $sshCode = $LASTEXITCODE
+    Step "打包完成 $size KB（$sha）"
+
+    # ---- 4. 上传 ----
+    $sshOpts = @('-i', $KeyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20')
+    Step "上传到服务器 ..."
+    $scpOut = & scp @sshOpts $tarball "$($Server):/tmp/jeve-web.tar.gz" 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        $scpOut | ForEach-Object { Write-Host "    $_" }
+        Fail "scp 失败"
+        exit 1
+    }
+    Step "上传完成"
+
+    # ---- 5. 服务器部署 ----
+    Step "服务器执行 deploy.sh ..."
+    $remote = "bash /srv/jeve-web/deploy.sh /tmp/jeve-web.tar.gz $sha"
+    $sshOut = & ssh @sshOpts $Server $remote 2>&1
+    $code = $LASTEXITCODE
     $sshOut | ForEach-Object { Write-Host "    $_" }
 
-    if ($sshCode -ne 0) {
-        Write-Fail "服务器部署失败（exit=$sshCode）"
-        Write-Warn "回滚：ssh $Server 'cd /srv/jeve-web && git reset --hard $(Get-Content /tmp/jeve-web.last-good) && systemctl restart jeve-web'"
+    if ($code -ne 0) {
+        Fail "服务器部署失败（exit=$code）"
+        Warn "回滚：ssh $Server 'cp -a /tmp/jeve-web.backup.*/ . && systemctl restart jeve-web'"
         exit 1
     }
 
-    # ---- 4. 从外网确认 ----
-    if (-not $Check) {
-        Start-Sleep -Seconds 2
-        try {
-            $r = Invoke-WebRequest 'https://eve-toolsbot.com/healthz' -UseBasicParsing -TimeoutSec 10
-            Write-Step "外网健康检查 $($r.StatusCode)  $($r.Content)"
-        }
-        catch {
-            Write-Warn "外网检查失败（服务器本地检查已通过）：$($_.Exception.Message)"
-        }
+    # ---- 6. 外网确认 ----
+    Start-Sleep -Seconds 2
+    try {
+        $r = Invoke-WebRequest 'https://eve-toolsbot.com/healthz' -UseBasicParsing -TimeoutSec 10
+        Step "外网检查 $($r.StatusCode)  $($r.Content)"
+    }
+    catch {
+        Warn "外网检查失败（服务器本地已通过）：$($_.Exception.Message)"
     }
 
-    Write-Step "完成"
+    Write-Host ''
+    Step "部署完成：$sha  $subject"
 }
 finally {
     Pop-Location
