@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
@@ -14,6 +14,7 @@ from app.models import (
     Asset,
     AssetSnapshot,
     Character,
+    Contract,
     ItemType,
     MarketOrder,
     TaskState,
@@ -81,31 +82,98 @@ def refresh_token(
 @router.delete("/characters/{character_pk}")
 def remove_character(
     character_pk: int,
+    purge: bool = Query(
+        default=False,
+        description="true = 连数据一起删；默认只断开授权、保留全部历史数据",
+    ),
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    """彻底删除一个角色：所有业务数据 + 本地保存的 token。
+    """断开一个角色的授权，**保留所有历史数据**。
 
-    外键都带了 `ON DELETE CASCADE`，理论上 `db.delete(character)` 就够；
-    但这里仍然显式逐表删除——SQLite 的外键开关是连接级的，任何一个连接没开
-    `PRAGMA foreign_keys` 就会留下孤儿行。显式删的代价可以忽略，换来的是确定性。
+    默认行为（`purge=false`）只做三件事：
 
-    token（access/refresh）就存在 `characters` 表里，删掉这一行等于删掉凭证。
+    1. `access_token = None`
+    2. `refresh_token = None`
+    3. `invalid = True`（调度器不再抓它，界面标成「需重新授权」）
+
+    资产、钱包、流水、挂单、快照、任务状态、作业记录**全部留着**——
+    那些数据抓回来不容易（合同物品要一个个请求），删掉就没了，
+    而你只是想让它停止抓取而已。
+
+    重新「＋ 添加角色」授权同一个号，token 会写回去，数据接着用。
+
+    `purge=true` 才是真删除：逐表清空 + 删掉角色行。外键本身带
+    `ON DELETE CASCADE`，但 SQLite 的外键开关是连接级的，显式删更确定。
     """
     character = db.get(Character, character_pk)
     if character is None or character.user_id != user.id:
         raise HTTPException(status_code=404, detail="角色不存在")
 
+    if not purge:
+        character.access_token = None
+        character.refresh_token = None
+        character.token_expires = None
+        character.invalid = True
+        db.commit()
+        log.info("断开角色 %s（%s）的授权，数据保留", character.name, character.character_id)
+        # 告诉前端留下了什么，用户好确认数据没丢
+        kept = {
+            "资产": db.scalar(
+                select(func.count()).select_from(Asset).where(Asset.character_id == character.id)
+            )
+            or 0,
+            "钱包流水": db.scalar(
+                select(func.count())
+                .select_from(WalletJournal)
+                .where(WalletJournal.character_id == character.id)
+            )
+            or 0,
+            "合同": db.scalar(
+                select(func.count()).select_from(Contract).where(Contract.character_id == character.id)
+            )
+            or 0,
+            "快照": db.scalar(
+                select(func.count())
+                .select_from(AssetSnapshot)
+                .where(AssetSnapshot.character_id == character.id)
+            )
+            or 0,
+        }
+        return {
+            "ok": True,
+            "mode": "disconnect",
+            "character_id": character_pk,
+            "name": character.name,
+            "kept": kept,
+        }
+
     removed: dict[str, int] = {}
-    for model in (Asset, MarketOrder, WalletJournal, WalletBalance, AssetSnapshot, TaskState, UpdateJob):
+    for model in (
+        Asset,
+        Contract,
+        MarketOrder,
+        WalletJournal,
+        WalletBalance,
+        AssetSnapshot,
+        TaskState,
+        UpdateJob,
+    ):
         count = db.execute(delete(model).where(model.character_id == character.id)).rowcount or 0
         if count:
             removed[model.__tablename__] = count
 
+    name = character.name
     db.delete(character)
     db.commit()
-    log.info("删除角色 %s（%s），清理 %s", character.name, character.character_id, removed)
-    return {"ok": True, "character_id": character_pk, "name": character.name, "removed": removed}
+    log.info("彻底删除角色 %s，清理 %s", name, removed)
+    return {
+        "ok": True,
+        "mode": "purge",
+        "character_id": character_pk,
+        "name": name,
+        "removed": removed,
+    }
 
 
 @router.get("/characters/health")
