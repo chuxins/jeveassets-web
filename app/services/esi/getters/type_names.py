@@ -18,11 +18,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 import httpx
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, union
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models import Asset, Character, ItemType
+from app.models import Asset, Character, CharacterSkill, ItemType
 from app.services.esi.base_getter import BaseGetter
 from app.services.esi.client import EsiClient
 
@@ -35,8 +35,16 @@ PERSIST_CHUNK = 500
 
 
 def missing_meta_types(db: Session, limit: int = 20000) -> list[int]:
-    """还要去抓的 type：被资产引用，且中文名或 group_id 还缺。"""
-    used = select(Asset.type_id).distinct().subquery()
+    """还要去抓的 type：被**资产或技能**引用，且中文名或 group_id 还缺。
+
+    早期只挑 `Asset.type_id`，于是技能书这类「不进机库但要看名字和分组」的 type
+    永远补不上 `group_id`——而中文组名必须按 group_id 查 ESI，
+    结果技能分组全是英文（`Gunnery` / `Missiles`）。
+    """
+    used = union(
+        select(Asset.type_id).distinct(),
+        select(CharacterSkill.skill_id).distinct(),
+    ).subquery()
     stmt = (
         select(ItemType.type_id)
         .where(
