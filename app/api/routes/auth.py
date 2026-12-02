@@ -176,15 +176,28 @@ def _handle_callback(
         log.exception("回调落库失败")
         return _login_fail(f"保存角色失败：{exc}")
 
-    # 带着刚授权的角色 id 跳回去：前端会直接聚焦这个角色，
-    # 否则多角色时按净值排序，用户登录 chuxins2 却看到 chuxins1 排在最前面，
-    # 会以为登错了号。
     response = RedirectResponse(f"/?character={character.id}", status_code=302)
     if request is not None:
-        # 授权角色 = 登录动作：把同一账号其他设备的会话踢下线。
-        # 不是每次建会话都踢（多标签、脚本会互相误伤），只在这一刻踢。
+        # **不踢其他设备的会话**。
+        #
+        # 早期实现里这里是 kick_others=True：授权一个角色就把该账号
+        # 所有加密会话全部撤销。问题是会话是**账号级**的——
+        # 在 A 上授权 chuxins1，B 上正在用的 chuxins2 也会被踢下线，
+        # 而用户根本不期望两个不同角色互相干扰。
+        #
+        # 独占其实靠下面这件事就够了：`character.device_id = 当前设备`。
+        # 角色绑到 A 之后，B 自然看不到它（设备过滤），但 B 的会话还在、
+        # 还能继续用自己那台设备上授权的角色。
+        #
+        # 真要「一台设备在线」的效果，把 SINGLE_DEVICE=1 打开即可。
         issue_session(
-            response, request, db, user, raw_device, device_id=device_id, kick_others=True
+            response,
+            request,
+            db,
+            user,
+            raw_device,
+            device_id=device_id,
+            kick_others=settings.single_device,
         )
     _kickoff_refresh(character.id, db)
     return response
