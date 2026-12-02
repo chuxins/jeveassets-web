@@ -48,11 +48,19 @@ def issue_session(
     user: User,
     raw_device: str | None,
     device_id: str | None = None,
+    kick_others: bool | None = None,
 ) -> UserSession:
     """登录成功后建会话，并把 session + device 两个 cookie 写到响应上。
 
     `device_id` 可以由调用方先算好传进来——授权回调需要提前知道设备 id，
     才能把新角色绑到这台设备上（而不是等会话建完再回头补）。
+
+    `kick_others`：要不要把同账号的其他会话踢下线。
+    - 授权角色时传 True：「新设备登录了角色，旧设备该下线」；
+    - 其它情况跟随 `SINGLE_DEVICE` 配置。
+
+    为什么不在所有登录里都踢：同一个浏览器的多个标签共享一个 session，
+    脚本一次建好几个会话也会互相踢，那属于误伤。
     """
     if device_id is None:
         device_id, fresh_device = _extract_device(request, raw_device)
@@ -62,14 +70,15 @@ def issue_session(
     ua = request.headers.get("user-agent")
     ip = request.client.host if request.client else None
 
-    if settings.single_device:
-        # 单设备模式：新设备登录，把该账号其他会话全部作废
+    should_kick = settings.single_device if kick_others is None else kick_others
+    if should_kick:
         for old in db.scalars(
             select(UserSession).where(
                 UserSession.user_id == user.id, UserSession.revoked_at.is_(None)
             )
         ):
             old.revoked_at = utcnow()
+        db.commit()
 
     from app.security import describe_device
 
@@ -117,22 +126,28 @@ def revoke_session(db: Session, session_id: str | None) -> None:
 
 def _resolve(
     db: Session, raw_session: str | None, raw_device: str | None
-) -> tuple[User, UserSession] | None:
-    """cookie → (user, session)；任何一环不满足都返回 None。"""
+) -> tuple[User | None, UserSession | None, str]:
+    """cookie → (user, session, 拒绝原因)。
+
+    拒绝原因要区分开：前端拿到 401 时要能告诉用户是「没登录」还是
+    「你在别处登录了，这台被顶下来」——后者莫名其妙跳回登录页最让人困惑。
+    """
     if not raw_session:
-        return None
+        return None, None, "no_session"
     session = db.get(UserSession, raw_session)
-    if session is None or session.revoked_at is not None:
-        return None
+    if session is None:
+        return None, None, "no_session"
+    if session.revoked_at is not None:
+        return None, session, "revoked"
 
     # 设备绑定：cookie 被搬到别的设备时 device cookie 不匹配，直接判无效
     known = read_device(raw_device)
     if known and known != session.device_id:
-        return None
+        return None, session, "device_mismatch"
 
     user = db.get(User, session.user_id)
     if user is None:
-        return None
+        return None, session, "no_user"
 
     # 把设备 id 挂在 user 对象上（临时属性，不入库）。
     # 这样 user_characters / resolve_character_scope 能直接读到它，
@@ -144,7 +159,16 @@ def _resolve(
     if session.last_seen_at is None or now - session.last_seen_at > TOUCH_INTERVAL:
         session.last_seen_at = now
         db.commit()
-    return user, session
+    return user, session, ""
+
+
+# 拒绝原因 → 给用户看的一句话
+REJECT_DETAIL = {
+    "no_session": "未登录或会话已失效",
+    "revoked": "账号已在其他设备登录，此设备已下线",
+    "device_mismatch": "会话与本设备不匹配，请重新登录",
+    "no_user": "账号不存在",
+}
 
 
 def current_user(
@@ -153,10 +177,13 @@ def current_user(
     jeve_session: str | None = Cookie(default=None, alias=settings.session_cookie),
     jeve_device: str | None = Cookie(default=None, alias=settings.device_cookie),
 ) -> User:
-    resolved = _resolve(db, jeve_session, jeve_device)
-    if resolved is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未登录或会话已失效")
-    return resolved[0]
+    user, _session, reject = _resolve(db, jeve_session, jeve_device)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=REJECT_DETAIL.get(reject, "未登录"),
+        )
+    return user
 
 
 def current_session(
@@ -166,10 +193,13 @@ def current_session(
     jeve_device: str | None = Cookie(default=None, alias=settings.device_cookie),
 ) -> tuple[User, UserSession]:
     """需要知道「当前是哪个设备」的接口用这个（比如列出/踢出设备）。"""
-    resolved = _resolve(db, jeve_session, jeve_device)
-    if resolved is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未登录或会话已失效")
-    return resolved
+    user, session, reject = _resolve(db, jeve_session, jeve_device)
+    if user is None or session is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=REJECT_DETAIL.get(reject, "未登录"),
+        )
+    return user, session
 
 
 def optional_user(
@@ -178,8 +208,8 @@ def optional_user(
     jeve_session: str | None = Cookie(default=None, alias=settings.session_cookie),
     jeve_device: str | None = Cookie(default=None, alias=settings.device_cookie),
 ) -> User | None:
-    resolved = _resolve(db, jeve_session, jeve_device)
-    return resolved[0] if resolved else None
+    user, _session, _reject = _resolve(db, jeve_session, jeve_device)
+    return user
 
 
 def user_characters(db: Session, user: User) -> list[Character]:

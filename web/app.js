@@ -57,8 +57,17 @@ function fmtSec(v) {
 async function api(path, options = {}) {
   const resp = await fetch(path, { credentials: "same-origin", ...options });
   if (resp.status === 401) {
-    showLogin();
-    throw new Error("unauthorized");
+    // 401 分两种：没登录，和「在别处登录被顶下线」。
+    // 后端把原因写在 detail 里，透出来用户才知道发生了什么。
+    let detail = "";
+    try {
+      const body = await resp.json();
+      detail = typeof body.detail === "string" ? body.detail : "";
+    } catch (_) {
+      /* 没 body 就按默认处理 */
+    }
+    showLogin(detail && detail !== "未登录或会话已失效" ? detail : "");
+    throw new Error(detail || "unauthorized");
   }
   if (!resp.ok) {
     let detail = resp.statusText;

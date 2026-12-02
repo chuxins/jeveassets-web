@@ -194,7 +194,11 @@ def _handle_callback(
 
     response = RedirectResponse("/", status_code=302)
     if request is not None:
-        issue_session(response, request, db, user, raw_device, device_id=device_id)
+        # 授权角色 = 登录动作：把同一账号其他设备的会话踢下线。
+        # 不是每次建会话都踢（多标签、脚本会互相误伤），只在这一刻踢。
+        issue_session(
+            response, request, db, user, raw_device, device_id=device_id, kick_others=True
+        )
     _kickoff_refresh(character.id, db)
     return response
 
