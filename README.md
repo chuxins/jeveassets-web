@@ -278,6 +278,68 @@ corporation_account_deposit     公司存款
 > 想在授权前先看界面效果：`python scripts/seed_wallet_demo.py` 注入 30 天演示流水，
 > `--clear` 清除。
 
+## 会话与设备隔离
+
+### 为什么不用签名 cookie
+
+原来的做法是 `sign_session({"uid": 2})`，无状态、签发不需要落库。代价是**收不回来**：
+
+- 换设备登录 → 旧 cookie 一直有效
+- 手机丢/电脑被人用 → 只能等 14 天自己过期
+- cookie 泄露 → 无法主动作废
+
+现在会话存在 `user_sessions` 表里，cookie 只放一个随机 id。
+
+### 设备绑定
+
+会话记录 `device_id`，它由两部分组成：服务端生成的随机值（存在长期
+`jeve_device` cookie 里）+ UA。cookie 里的 `jeve_device` 也是签过名的。
+
+于是**把 `jeve_session` 抄到另一台机器没用**——那台机器没有对应的
+`jeve_device`，会话校验直接判 401。
+
+实测（`scripts/check_sessions.py`）：
+
+```
+1) 建会话 … device cookie 有
+2) 完整 cookie        → /api/me 200
+3) 缺 device cookie   → 200   （等同浏览器清 cookie，放行否则会莫名登出）
+4) device 不匹配      → 401   ← cookie 被抄走时的拦截点
+5) 设备列表           → 200
+6) 登出后旧 cookie    → 401
+7) 伪造 session id    → 401
+```
+
+第 3 条是有意放宽的：用户清了浏览器 cookie 后如果严格拒绝，会被莫名其妙锁在门外。
+代价是攻击者需要**同时**拿到两个 cookie 才能冒用。
+
+### 设备管理
+
+顶部工具栏「设备」按钮：
+
+```
+已登录设备（2）
+  Chrome / Windows   · 127.0.0.1 · 刚刚        [当前设备]
+  Safari / iOS       · 1.2.3.4   · 2 小时前    [踢出]
+
+  [踢出其他所有设备]
+```
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/sessions` | 当前账号的活跃会话 |
+| DELETE | `/sessions/{id}` | 踢掉指定设备 |
+| DELETE | `/sessions` | 踢掉除当前设备外的所有 |
+
+踢出 = 把 `revoked_at` 写上，那台设备下次请求就 401，不用等过期。
+
+### 单设备模式
+
+`.env` 里 `SINGLE_DEVICE=1` 打开后，新设备登录会把该账号**其他会话全部作废**——
+同一时间只有一台设备在线。
+
+默认关闭。开了之后多开浏览器标签没事（同一个 session），换浏览器就要重新登录。
+
 ## 标签与自定义列
 
 ### 标签
