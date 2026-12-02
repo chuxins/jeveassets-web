@@ -1,4 +1,4 @@
-"""ORM 模型：对应技术设计文档 §6。"""
+"""ORM 模型：对应技术设计文档（docs/design.md）§6。"""
 from __future__ import annotations
 
 from datetime import datetime

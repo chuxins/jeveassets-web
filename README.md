@@ -7,7 +7,8 @@
 
 - 上游：Java 8 + Swing 桌面程序（GPL-2.0，143,900 行 / 666 个类）
 - 本仓库：Python 3.12 + FastAPI + SQLAlchemy 2 + 零构建 ES Module 前端
-- 设计文档：[docs/技术设计文档.md](docs/技术设计文档.md)
+- 设计文档：[docs/design.md](docs/design.md)
+- 许可证：GPL-2.0（跟随上游 jEveAssets）
 
 ## 快速开始
 
@@ -994,7 +995,7 @@ app/
 web/                       零构建前端（index.html / app.js / style.css）
 tests/                     valuation / filter / assets 扁平化 / price 解析与 i18n
 scripts/                   smoke.py 端到端冒烟、check_price*.py / check_value.py 诊断
-docs/技术设计文档.md
+docs/design.md             技术设计文档
 ```
 
 ## 已验证（P1a 冒烟）

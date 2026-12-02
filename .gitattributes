@@ -1,0 +1,24 @@
+# 换行符：Shell 脚本在 Windows 上被提交成 CRLF 的话，服务器上 bash 会报
+# "/usr/bin/env: 'bash\r': No such file or directory"。这里强制 LF。
+*.sh    text eol=lf
+*.bash  text eol=lf
+Dockerfile      text eol=lf
+docker-compose.yml text eol=lf
+alembic.ini     text eol=lf
+*.py    text eol=lf
+*.md    text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.toml  text eol=lf
+*.json  text eol=lf
+
+# Windows 侧脚本保持 CRLF，PowerShell 两种都能吃但 CRLF 更符合编辑器默认
+*.ps1   text eol=crlf
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+
+# 二进制
+*.png   binary
+*.jpg   binary
+*.ico   binary
+*.db    binary

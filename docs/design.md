@@ -903,6 +903,6 @@ jeveassets-web/
 ├─ web/                        index.html / app.js / style.css
 ├─ tests/                      valuation, filter, assets, price
 ├─ scripts/                    smoke.py（端到端）、check_price*.py / check_value.py（诊断）
-├─ docs/技术设计文档.md
+├─ docs/design.md
 ├─ requirements.txt / Dockerfile / docker-compose.yml / .env.example
 ```
