@@ -416,6 +416,78 @@ alembic 每次启动刷 7 行 `setup plugin ...`。试过三种方式才压住�
 还有个陷阱：`fileConfig()` 内部会 `logger.disabled = 0`（见 `logging/config.py`
 的 `_install_loggers`），所以在它之前设的静音会失效——必须设在外层。
 
+## 部署（Ubuntu + systemd + nginx）
+
+线上：**https://eve-toolsbot.com**，服务器 `47.108.149.69`。
+
+### 目录与服务
+
+```
+/srv/jeve-web/            代码（git archive 解压）
+/srv/jeve-web/.venv/      Python venv
+/srv/jeve-web/.env        生产配置（600 权限，不入库）
+/srv/jeve-web/data/
+  jeve.db                 SQLite
+  sde/items.xml           38,651 个类型
+  sde/locations.xml       15,032 个地点
+```
+
+```bash
+systemctl status jeve-web      # active (running)
+systemctl restart jeve-web
+journalctl -u jeve-web -f      # 跟日志
+```
+
+端口 `127.0.0.1:5098`，nginx 反代到 `eve-toolsbot.com`，证书复用
+`/etc/letsencrypt/live/eve-toolsbot.com/`（覆盖主域名，2027-02 到期）。
+
+### 首次部署踩的坑
+
+**① SQLite 上的迁移必须幂等**
+
+`alter_column` 在 batch 模式下要「建新表 → 拷数据 → 换名」，而 **DDL 不参与事务**
+（alembic 自己也打 "Will assume non-transactional DDL"）。中途失败会留下
+「索引已建、版本未记」的半应用状态，之后每次启动都撞：
+
+```
+sqlite3.OperationalError: index ix_assets_root_loc already exists
+```
+
+表现是进程静默退出、`systemctl` 显示 `status=3/NOTIMPLEMENTED`、日志里**没有 traceback**。
+
+现在迁移只用 `CREATE INDEX IF NOT EXISTS`，重跑多少次都安全。
+
+**② 服务器缺 `python3.14-venv`**
+
+```bash
+apt install -y python3.14-venv
+```
+
+**③ `.env` 里漏了 `MOCK_MODE=0`**
+
+不设的话默认 `True`，`/healthz` 返回 `"mock_mode": true`，OAuth 相关行为不对。
+
+**④ EVE 开发者站点要改回调地址**
+
+注册值必须和请求值逐字节一致，生产是：
+
+```
+https://eve-toolsbot.com/callback
+```
+
+改之前 `/auth/login` 会 302 到 EVE，然后 EVE 报 redirect_uri 不匹配。
+
+### 更新部署
+
+```powershell
+# 本地打包 → 上传 → 解压 → 重启
+git archive --format=tar.gz -o "$env:TEMP\jeve-web.tar.gz" HEAD
+scp "$env:TEMP\jeve-web.tar.gz" root@47.108.149.69:/tmp/
+ssh root@47.108.149.69 "tar -xzf /tmp/jeve-web.tar.gz -C /srv/jeve-web && systemctl restart jeve-web"
+```
+
+`.env` 和 `data/` 不在包里，解压不会覆盖它们。
+
 ## 点「更新数据」会发生什么
 
 一个作业里按顺序跑完**所有角色**的完整任务链，然后界面自动重载——不需要手动 F5。
