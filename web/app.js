@@ -127,20 +127,40 @@ async function doLogout() {
 
 // ---------- 启动 ----------
 async function boot() {
-  const loginError = new URLSearchParams(location.search).get("login_error");
+  const params = new URLSearchParams(location.search);
+  const loginError = params.get("login_error");
+  const focusCharacter = params.get("character");
+
   try {
     state.me = await api("/api/me");
   } catch (_) {
     showLogin(loginError ? `登录失败：${loginError}` : "");
     await probeLoginOptions();
-    if (loginError) {
-      // 清掉地址栏上的错误，避免刷新后又弹一次
-      const url = new URL(location.href);
-      url.searchParams.delete("login_error");
-      history.replaceState(null, "", url.pathname + url.search + url.hash);
-    }
-    return;
   }
+
+  // 授权回调带回 ?character=<pk>：直接聚焦刚登录的那个号。
+  // 多角色时按净值排序，不聚焦的话用户登录小号却看到大号排在最前面，
+  // 会以为登错了。
+  if (focusCharacter) {
+    const exists = (state.me?.characters || []).some(
+      (c) => String(c.id) === String(focusCharacter)
+    );
+    if (exists) {
+      state.characterId = String(focusCharacter);
+      pushLog("ok", `已登录角色：${state.me.characters.find((c) => String(c.id) === String(focusCharacter)).name}`);
+    }
+    // 清掉地址栏参数，刷新后不该再聚焦一次
+    const url = new URL(location.href);
+    url.searchParams.delete("character");
+    url.searchParams.delete("login_error");
+    history.replaceState(null, "", url.pathname + url.search + url.hash);
+  } else if (loginError) {
+    const url = new URL(location.href);
+    url.searchParams.delete("login_error");
+    history.replaceState(null, "", url.pathname + url.search + url.hash);
+  }
+
+  if (!state.me) return;
   $("loginBar").hidden = true;
   $("app").hidden = false;
   $("btnLogout").hidden = false;

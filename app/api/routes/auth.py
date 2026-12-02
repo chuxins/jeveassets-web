@@ -130,7 +130,6 @@ def _handle_callback(
     except oauth.OAuthError as exc:
         log.warning("换 token 失败: %s", exc)
         return _login_fail(str(exc))
-
     try:
         # 先定下设备 id：新角色要绑到这台设备上，不能等会话建完再回头补
         from app.security import new_device_id, read_device
@@ -148,34 +147,19 @@ def _handle_callback(
             )
             db.add(character)
             db.flush()
+            log.info("新角色 %s 绑定到设备 %s…", character.name, device_id[:8])
         else:
             # 已有角色重新授权：挂到别的 user 下（历史遗留）就一起并过来
             if character.user_id != target.id:
                 character.user_id = target.id
-            # 无主的（设备隔离上线之前加的）绑到这次授权的设备
-            if not character.device_id:
-                character.device_id = device_id
+            # **只把这次授权的角色绑到这台设备**，不碰其他角色。
+            #
+            # 早期版本在这里顺手把「所有无主 / 失联角色」一起认领过来，
+            # 结果用户只授权了 chuxins1，chuxins4 也跟着出现在同一台设备上——
+            # 看起来像「一次登录登了两个号」。角色归哪台设备，只由
+            # 「你在哪台设备上授权它」决定，别的一律不猜。
+            character.device_id = device_id
         user = target
-
-        # 认领无主 / 失联角色：
-        #   - device_id 为空 → 设备隔离上线之前的老数据；
-        #   - device_id 指向一台**从来没出现过**的设备 → 那个设备 id 已经无法重现
-        #     （清 cookie、重装浏览器都会这样），角色会永久不可见，得救回来。
-        #
-        # 只认「没见过」的设备，不认「见过但现在没活跃会话」的——
-        # 后者只是那台设备暂时没开，不该被别的设备抢走角色。
-        from app.models import UserSession
-
-        known_devices = {d for (d,) in db.execute(select(UserSession.device_id).distinct())}
-        adopted = 0
-        for orphan in db.scalars(
-            select(Character).where(Character.user_id == user.id)
-        ):
-            if not orphan.device_id or orphan.device_id not in known_devices:
-                orphan.device_id = device_id
-                adopted += 1
-        if adopted:
-            log.info("把 %s 个角色绑定到设备 %s…", adopted, device_id[:8])
 
         granted = oauth.store_tokens(character, token, pending.scopes)
         # 「请求了但没授予」的 scope 记进 missing_scopes，界面上能直接看到缺什么
@@ -192,7 +176,10 @@ def _handle_callback(
         log.exception("回调落库失败")
         return _login_fail(f"保存角色失败：{exc}")
 
-    response = RedirectResponse("/", status_code=302)
+    # 带着刚授权的角色 id 跳回去：前端会直接聚焦这个角色，
+    # 否则多角色时按净值排序，用户登录 chuxins2 却看到 chuxins1 排在最前面，
+    # 会以为登错了号。
+    response = RedirectResponse(f"/?character={character.id}", status_code=302)
     if request is not None:
         # 授权角色 = 登录动作：把同一账号其他设备的会话踢下线。
         # 不是每次建会话都踢（多标签、脚本会互相误伤），只在这一刻踢。

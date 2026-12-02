@@ -58,6 +58,19 @@ def main() -> int:
     db = SessionLocal()
     made = []
     try:
+        # 这个脚本会造 kick_others=True 的会话，也就是**踢掉该账号所有活跃会话**。
+        # 在真实环境跑会把正在用的人踢下线（我踩过，用户所有会话被清空）。
+        # 所以发现有人在用时默认拒绝，除非加 --force。
+        active = list(
+            db.scalars(select(UserSession).where(UserSession.revoked_at.is_(None)))
+        )
+        if active and "--force" not in sys.argv:
+            print(f"检测到 {len(active)} 个活跃会话（可能有人正在用）。")
+            print("这个脚本会把它们全部踢掉。确认要跑就加 --force。")
+            for s in active:
+                print(f"  {s.device_label}  {s.ip}  {s.last_seen_at}")
+            return 2
+
         user = db.scalar(select(User).order_by(User.id))
         if user is None:
             print("库里没有用户，先登录一次")
