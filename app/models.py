@@ -47,6 +47,9 @@ class Character(Base):
     access_token: Mapped[str | None] = mapped_column(Text, nullable=True)  # AES-GCM 密文
     token_expires: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     invalid: Mapped[bool] = mapped_column(Boolean, default=False)
+    # 这个角色是在哪台设备上授权的。为空 = 设备隔离上线之前加的，等下一次登录认领。
+    # 抓取不看这个字段（所有角色都要保持数据新鲜），只有「能不能看见」看它。
+    device_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     added_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
     user: Mapped[User] = relationship(back_populates="characters")

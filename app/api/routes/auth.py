@@ -132,6 +132,11 @@ def _handle_callback(
         return _login_fail(str(exc))
 
     try:
+        # 先定下设备 id：新角色要绑到这台设备上，不能等会话建完再回头补
+        from app.security import new_device_id, read_device
+
+        device_id = read_device(raw_device) or new_device_id()
+
         character = db.scalar(select(Character).where(Character.character_id == character_id))
         target = _resolve_user(db, claims, raw_session)
         if character is None:
@@ -139,6 +144,7 @@ def _handle_callback(
                 user_id=target.id,
                 character_id=character_id,
                 name=str(claims.get("name") or "Unknown"),
+                device_id=device_id,
             )
             db.add(character)
             db.flush()
@@ -146,7 +152,23 @@ def _handle_callback(
             # 已有角色重新授权：挂到别的 user 下（历史遗留）就一起并过来
             if character.user_id != target.id:
                 character.user_id = target.id
+            # 无主的（设备隔离上线之前加的）绑到这次授权的设备
+            if not character.device_id:
+                character.device_id = device_id
         user = target
+
+        # 该账号其他无主角色也一并认领：谁先登录谁拿到，
+        # 之后别的设备就看不到了——这正好是「设备隔离」想要的效果
+        adopted = 0
+        for orphan in db.scalars(
+            select(Character).where(
+                Character.user_id == user.id, Character.device_id.is_(None)
+            )
+        ):
+            orphan.device_id = device_id
+            adopted += 1
+        if adopted:
+            log.info("把 %s 个无主角色绑定到设备 %s…", adopted, device_id[:8])
 
         granted = oauth.store_tokens(character, token, pending.scopes)
         # 「请求了但没授予」的 scope 记进 missing_scopes，界面上能直接看到缺什么
@@ -165,7 +187,7 @@ def _handle_callback(
 
     response = RedirectResponse("/", status_code=302)
     if request is not None:
-        issue_session(response, request, db, user, raw_device)
+        issue_session(response, request, db, user, raw_device, device_id=device_id)
     _kickoff_refresh(character.id, db)
     return response
 
@@ -327,7 +349,11 @@ def me(user: User = Depends(current_user), db: Session = Depends(get_db)) -> MeO
     from app.models import Asset, TaskState
 
     characters: list[CharacterOut] = []
-    for character in db.scalars(select(Character).where(Character.user_id == user.id).order_by(Character.id)):
+    # 走 user_characters 而不是直接查表：它会按当前设备过滤，
+    # 保证换了设备看不到别人授权的角色
+    from app.api.deps import user_characters
+
+    for character in user_characters(db, user):
         asset_count = int(
             db.scalar(select(func.count()).select_from(Asset).where(Asset.character_id == character.id)) or 0
         )

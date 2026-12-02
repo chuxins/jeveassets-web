@@ -47,9 +47,17 @@ def issue_session(
     db: Session,
     user: User,
     raw_device: str | None,
+    device_id: str | None = None,
 ) -> UserSession:
-    """登录成功后建会话，并把 session + device 两个 cookie 写到响应上。"""
-    device_id, fresh_device = _extract_device(request, raw_device)
+    """登录成功后建会话，并把 session + device 两个 cookie 写到响应上。
+
+    `device_id` 可以由调用方先算好传进来——授权回调需要提前知道设备 id，
+    才能把新角色绑到这台设备上（而不是等会话建完再回头补）。
+    """
+    if device_id is None:
+        device_id, fresh_device = _extract_device(request, raw_device)
+    else:
+        fresh_device = read_device(raw_device) is None
 
     ua = request.headers.get("user-agent")
     ip = request.client.host if request.client else None
@@ -126,6 +134,11 @@ def _resolve(
     if user is None:
         return None
 
+    # 把设备 id 挂在 user 对象上（临时属性，不入库）。
+    # 这样 user_characters / resolve_character_scope 能直接读到它，
+    # 25 个调用点一行都不用改。
+    user._device_id = session.device_id  # type: ignore[attr-defined]
+
     # 滑动续期：隔一会儿才写一次库
     now = utcnow()
     if session.last_seen_at is None or now - session.last_seen_at > TOUCH_INTERVAL:
@@ -170,7 +183,31 @@ def optional_user(
 
 
 def user_characters(db: Session, user: User) -> list[Character]:
-    return list(db.scalars(select(Character).where(Character.user_id == user.id).order_by(Character.id)))
+    """当前设备能看到的角色。
+
+    角色绑定在授权它的那台设备上（`Character.device_id`），所以换一台设备
+    就看不到别人的角色——这就是「设备隔离」的可见性那一半。
+
+    抓取不经过这里，调度器照旧抓所有角色，数据不会因为你不看它就变旧。
+
+    `device_id` 为空的老角色（设备隔离上线之前加的）在**授权回调**里认领，
+    这里不做认领——两个设备同时访问会互相抢。
+    """
+    device_id = getattr(user, "_device_id", None)
+    rows = list(
+        db.scalars(select(Character).where(Character.user_id == user.id).order_by(Character.id))
+    )
+    if device_id is None:
+        # 没有设备上下文（CLI 脚本、测试）→ 不过滤
+        return rows
+    return [c for c in rows if c.device_id == device_id]
+
+
+def all_user_characters(db: Session, user: User) -> list[Character]:
+    """该账号的全部角色，跨设备。调度器 / 汇总统计用。"""
+    return list(
+        db.scalars(select(Character).where(Character.user_id == user.id).order_by(Character.id))
+    )
 
 
 def resolve_character_scope(

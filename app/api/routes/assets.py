@@ -201,7 +201,10 @@ def bulk_tag(
         raise HTTPException(status_code=400, detail="tags 不能为空")
 
     mode = str(payload.get("mode") or "add")
-    owned = {c.id for c in db.scalars(select(Character).where(Character.user_id == user.id))}
+    # 只允许操作本设备能看到的角色——看不见的东西也不该能改
+    from app.api.deps import user_characters
+
+    owned = {c.id for c in user_characters(db, user)}
 
     rows = list(db.scalars(select(Asset).where(Asset.id.in_(ids))))
     touched = 0

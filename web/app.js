@@ -879,7 +879,17 @@ async function loadCharacterCards() {
   const summary = body.summary || {};
   state.charRows = rows; // 删除弹窗要拿净值/条目数做上下文
   if (!rows.length) {
-    box.hidden = true;
+    // 角色是按设备隔离的：这台设备没授权过就什么都看不到，
+    // 所以这里不是「没数据」而是「还没添加角色」，得把话说清楚
+    box.hidden = false;
+    box.innerHTML = `
+      <div class="char-empty">
+        <p>这台设备还没有角色。</p>
+        <p class="hint">
+          角色绑在<b>授权它的那台设备</b>上——别的设备授权过的号，这里看不到。
+          要在这台设备上用，点右上角「＋ 添加角色」授权一次即可。
+        </p>
+      </div>`;
     return;
   }
   box.hidden = false;

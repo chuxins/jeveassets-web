@@ -432,6 +432,18 @@ tr.expanded-child td { background: rgba(255, 255, 255, 0.015); }
 }
 .cc-warn { color: var(--warn); }
 
+/* ---------- 角色空状态（新设备还没授权）---------- */
+.char-empty {
+  grid-column: 1 / -1;
+  padding: 22px 20px;
+  border: 1px dashed var(--line);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.015);
+  text-align: center;
+}
+.char-empty p { margin: 0 0 6px; font-size: 13px; color: var(--text); }
+.char-empty .hint { font-size: 12px; color: var(--muted); line-height: 1.7; margin: 0; }
+
 /* ---------- 设备列表 ---------- */
 .device-list { margin-top: 10px; }
 .device-row {
