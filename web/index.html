@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>jeve-web · jEveAssets Web 版</title>
+  <link rel="stylesheet" href="/static/style.css?v={{BUILD}}" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">◈</span>
+      <div>
+        <h1>jeve-web</h1>
+        <p class="sub" id="brandSub">jEveAssets 的 Web 重写版</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <select id="ownerSelect" class="control" title="角色 / 公司"></select>
+      <!-- 添加角色 = 再走一次 ESI 授权，把另一个角色挂到同一账号下 -->
+      <a id="btnAddCharacter" class="btn ghost" href="/auth/login" title="授权一个新角色，挂到当前账号下" hidden>＋ 添加角色</a>
+      <button id="btnUpdate" class="btn primary" title="触发 ESI 抓取">更新数据</button>
+      <label class="control toggle"><input type="checkbox" id="forceUpdate" /> 强制</label>
+      <button id="btnLogout" class="btn ghost" hidden>退出</button>
+    </div>
+  </header>
+
+  <!-- 未登录：一行提示就够了，不再占一整块登录卡片 -->
+  <div id="loginBar" class="login-bar" hidden>
+    <span id="loginHint">未登录</span>
+    <a id="btnEsiLogin" class="btn primary" href="/auth/login">使用 EVE 账号登录</a>
+  </div>
+
+  <main id="app" hidden>
+    <!-- 角色卡（原来是登录面板的位置；已登录后这里变成角色总览） -->
+    <section class="char-cards" id="charCards" hidden></section>
+
+    <!-- 统计卡 -->
+    <section class="cards" id="cards">
+      <div class="card"><span class="card-label">总估值</span><strong id="statValue">—</strong><small>ISK</small></div>
+      <div class="card"><span class="card-label">条目数</span><strong id="statItems">—</strong><small>行</small></div>
+      <div class="card"><span class="card-label">总体积</span><strong id="statVolume">—</strong><small>m³</small></div>
+      <div class="card"><span class="card-label">最大类别</span><strong id="statTop">—</strong><small id="statTopShare"></small></div>
+      <div class="card" id="cardChange" title="和上一个快照日相比">
+        <span class="card-label">较上次</span>
+        <strong id="statChange">—</strong>
+        <small id="statChangeSub"></small>
+      </div>
+      <div class="card" id="cardWallet" title="钱包余额（需要 esi-wallet 授权）" hidden>
+        <span class="card-label">钱包</span>
+        <strong id="statWallet">—</strong>
+        <small>ISK</small>
+      </div>
+    </section>
+
+    <!-- 钱包详情 -->
+    <section class="wallet-panel" id="walletPanel" hidden>
+      <div class="trend-head">
+        <h3>钱包</h3>
+        <div class="tabs small" id="walletRange">
+          <button class="tab" data-days="7">7 天</button>
+          <button class="tab active" data-days="30">30 天</button>
+          <button class="tab" data-days="90">90 天</button>
+        </div>
+        <label class="control toggle" title="剔除小号搬钱、公司账户调拨这类内部腾挪，只看真实经营收支">
+          <input type="checkbox" id="excludeTransfers" /> 排除内部转账
+        </label>
+        <button id="btnWalletClose" class="btn ghost small">收起</button>
+      </div>
+      <div class="wallet-summary" id="walletSummary"></div>
+      <div class="wallet-body">
+        <div class="wallet-types" id="walletTypes"></div>
+        <div class="wallet-journal">
+          <table class="journal-table">
+            <thead>
+              <tr><th>时间</th><th>类型</th><th class="num">金额</th><th class="num">余额</th><th>对手方</th><th>说明</th></tr>
+            </thead>
+            <tbody id="journalBody"></tbody>
+          </table>
+          <div class="journal-empty" id="journalEmpty" hidden>这段时间没有流水</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 合同 -->
+    <section class="trend" id="contractPanel" hidden>
+      <div class="trend-head">
+        <h3>合同</h3>
+        <div class="tabs small" id="contractFilter">
+          <button class="tab active" data-filter="active">进行中</button>
+          <button class="tab" data-filter="all">全部</button>
+          <button class="tab" data-filter="finished">已完成</button>
+        </div>
+        <button id="btnContractValuate" class="btn ghost small" title="把还没抓过物品的合同补齐，才能算盈亏">补齐估值</button>
+        <button id="btnContractRefresh" class="btn ghost small" title="重新从 ESI 抓合同">刷新</button>
+      </div>
+      <div class="contract-summary" id="contractSummary"></div>
+      <div class="contract-list">
+        <table class="journal-table">
+          <thead>
+            <tr>
+              <th>ID</th><th>类型</th><th>状态</th>
+              <th class="num">合同价</th><th class="num">物值</th><th class="num">盈亏</th>
+              <th>对方</th><th>到期</th><th></th>
+            </tr>
+          </thead>
+          <tbody id="contractBody"></tbody>
+        </table>
+        <div class="journal-empty" id="contractEmpty" hidden>没有符合条件的合同</div>
+      </div>
+    </section>
+
+    <!-- 趋势 -->
+    <section class="trend" id="trendPanel" hidden>
+      <div class="trend-head">
+        <h3>资产趋势</h3>
+        <div class="tabs small" id="trendRange">
+          <button class="tab" data-days="7">7 天</button>
+          <button class="tab active" data-days="30">30 天</button>
+          <button class="tab" data-days="90">90 天</button>
+          <button class="tab" data-days="365">1 年</button>
+        </div>
+        <button id="btnSnapshotNow" class="btn ghost small" title="立刻记一份今天的快照">记一笔</button>
+      </div>
+      <div class="trend-chart" id="trendChart"></div>
+    </section>
+
+    <div class="layout">
+      <aside class="sidebar">
+        <h3>汇总</h3>
+        <div class="tabs small" id="summaryDims">
+          <button class="tab active" data-dim="category">类别</button>
+          <button class="tab" data-dim="tech">档次</button>
+          <button class="tab" data-dim="location">地点</button>
+          <button class="tab" data-dim="owner">角色</button>
+        </div>
+        <ul class="summary-list" id="summaryList"></ul>
+        <h3>类别筛选</h3>
+        <ul class="summary-list" id="categoryList"></ul>
+      </aside>
+
+      <section class="content">
+        <div class="toolbar">
+          <input id="search" class="control grow" type="search" placeholder="搜索名称 / 类别 / 地点 / 角色…" />
+          <select id="locationFilter" class="control"></select>
+          <select id="techFilter" class="control" title="装备档次：势力 / 死亡空间 / 官员 / T2…"></select>
+          <button id="btnHighValue" class="btn ghost" title="势力 + 死亡空间 + 官员装备，按价值降序">高价值装备</button>
+          <label class="control toggle" title="把舰船/容器里的东西收进父行，只显示摘要">
+            <input type="checkbox" id="collapseToggle" checked /> 折叠
+          </label>
+          <select id="viewSelect" class="control" title="保存的筛选方案">
+            <option value="">筛选方案…</option>
+          </select>
+          <button id="btnSaveView" class="btn ghost" title="把当前筛选条件存成一个方案">保存方案</button>
+          <button id="btnDeleteView" class="btn ghost" title="删除当前选中的方案" hidden>×</button>
+          <button id="btnColumns" class="btn ghost" title="选择显示哪些列">列</button>
+          <select id="priceMode" class="control" title="价格模式"></select>
+          <select id="pageSize" class="control">
+            <option value="50">50 / 页</option>
+            <option value="100">100 / 页</option>
+            <option value="200">200 / 页</option>
+          </select>
+          <a id="btnExport" class="btn ghost" href="#">导出 CSV</a>
+        </div>
+
+        <div class="table-wrap">
+          <table id="assetTable">
+            <thead><tr id="tableHead"></tr></thead>
+            <tbody id="tableBody"></tbody>
+          </table>
+          <div id="emptyState" class="empty" hidden>没有符合条件的资产</div>
+        </div>
+
+        <footer class="pager">
+          <button id="btnPrev" class="btn ghost">上一页</button>
+          <span id="pageInfo" class="pager-info">—</span>
+          <button id="btnNext" class="btn ghost">下一页</button>
+        </footer>
+      </section>
+    </div>
+
+    <section class="logpanel" id="logPanel" hidden>
+      <header>
+        <h3>抓取进度</h3>
+        <button id="btnCloseLog" class="btn ghost small">关闭</button>
+      </header>
+      <pre id="logBody"></pre>
+    </section>
+  </main>
+
+  <!-- 通用弹窗容器（危险操作确认等） -->
+  <div id="modalHost" class="modal-host" hidden></div>
+
+  <script type="module" src="/static/app.js?v={{BUILD}}"></script>
+</body>
+</html>

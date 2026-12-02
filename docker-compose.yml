@@ -1,0 +1,42 @@
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://jeve:jeve@postgres:5432/jeve
+      BASE_URL: http://localhost:8000
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # P1：把抓取搬到独立 worker（RQ/Celery），api 只负责查询
+  # worker:
+  #   build: .
+  #   command: ["python", "-m", "app.worker"]
+  #   env_file: [.env]
+  #   depends_on: [postgres, redis]
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: jeve
+      POSTGRES_PASSWORD: jeve
+      POSTGRES_DB: jeve
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U jeve"]
+      interval: 10s
+      retries: 5
+    restart: unless-stopped
+
+  # redis:
+  #   image: redis:7-alpine
+  #   restart: unless-stopped
+
+volumes:
+  pgdata:

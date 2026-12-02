@@ -1,0 +1,10 @@
+fastapi==0.162.4
+uvicorn==0.38.0
+httpx==0.28.1
+SQLAlchemy==2.1.8
+alembic==1.20.1
+pydantic-settings==2.13.0
+itsdangerous==2.2.0
+python-multipart==0.0.20
+cryptography==50.0.2
+lxml==6.1.3

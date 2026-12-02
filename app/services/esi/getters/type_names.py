@@ -1,0 +1,228 @@
+"""物品与组的中文名：按 ESI 官方译名补齐 `ItemType.name_zh` / `group_name_zh`。
+
+两个前提事实决定了实现方式：
+
+1. SDE 的 `items.xml` 只给 `group="Plagioclase"` 这种**组名**，不给组 id；
+   中文组名只能按 `group_id` 查 `/universe/groups/{id}/?language=zh`，
+   所以 `group_id` 必须先由 type 端点回填。
+2. 这两类端点都没有批量接口，只能逐个查。公共 universe 端点是只读、
+   带 ETag、不计 ESI 错误配额的，所以这里用线程池并发，不走串行闸门。
+
+647 个物品约 15 秒，之后每次只需补新出现的几十个。
+"""
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any
+
+import httpx
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.models import Asset, Character, ItemType
+from app.services.esi.base_getter import BaseGetter
+from app.services.esi.client import EsiClient
+
+log = logging.getLogger(__name__)
+
+LANGUAGE = "zh"
+WORKERS = 8
+HTTP_TIMEOUT = 20.0
+PERSIST_CHUNK = 500
+
+
+def missing_meta_types(db: Session, limit: int = 20000) -> list[int]:
+    """还要去抓的 type：被资产引用，且中文名或 group_id 还缺。"""
+    used = select(Asset.type_id).distinct().subquery()
+    stmt = (
+        select(ItemType.type_id)
+        .where(
+            ItemType.type_id.in_(select(used.c.type_id)),
+            or_(ItemType.name_zh.is_(None), ItemType.group_id.is_(None)),
+        )
+        .order_by(ItemType.type_id)
+        .limit(limit)
+    )
+    return [int(tid) for (tid,) in db.execute(stmt)]
+
+
+def missing_zh_groups(db: Session, limit: int = 5000) -> list[int]:
+    """还缺中文名的组。"""
+    stmt = (
+        select(ItemType.group_id)
+        .where(ItemType.group_id.is_not(None), ItemType.group_name_zh.is_(None))
+        .distinct()
+        .limit(limit)
+    )
+    return [int(g) for (g,) in db.execute(stmt)]
+
+
+def _get_json(client: httpx.Client, path: str, retries: int = 2) -> dict[str, Any] | None:
+    url = f"{settings.esi_base_url}{path}"
+    for attempt in range(retries + 1):
+        try:
+            resp = client.get(url, params={"language": LANGUAGE, "datasource": "tranquility"})
+            if resp.status_code == 200:
+                return resp.json()
+            if resp.status_code in (420, 429):
+                continue
+        except (httpx.HTTPError, ValueError):
+            pass
+        if attempt == retries:
+            return None
+    return None
+
+
+def _fetch_type(client: httpx.Client, type_id: int) -> tuple[int, str | None, int | None]:
+    payload = _get_json(client, f"/universe/types/{type_id}/")
+    if not payload:
+        return type_id, None, None
+    name = str(payload.get("name") or "").strip() or None
+    try:
+        group_id = int(payload["group_id"]) if payload.get("group_id") is not None else None
+    except (TypeError, ValueError):
+        group_id = None
+    return type_id, name, group_id
+
+
+def _fetch_group(client: httpx.Client, group_id: int) -> tuple[int, str | None]:
+    payload = _get_json(client, f"/universe/groups/{group_id}/")
+    if not payload:
+        return group_id, None
+    return group_id, (str(payload.get("name") or "").strip() or None)
+
+
+def _run_parallel(items, worker, progress=None, label: str = ""):
+    """通用并发收尾：8 线程 + 每 200 个报一次进度。"""
+    if not items:
+        return []
+    out = []
+    done = 0
+    with httpx.Client(
+        timeout=HTTP_TIMEOUT,
+        headers={"User-Agent": settings.esi_user_agent},
+        limits=httpx.Limits(max_connections=WORKERS + 2),
+    ) as client:
+        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            futures = [pool.submit(worker, client, item) for item in items]
+            for future in as_completed(futures):
+                out.append(future.result())
+                done += 1
+                if progress and done % 200 == 0:
+                    progress("info", f"{label}进度 {done}/{len(items)}")
+    return out
+
+
+def fetch_type_meta(
+    type_ids: list[int], progress: Callable[[str, str], None] | None = None
+) -> dict[int, tuple[str | None, int | None]]:
+    """返回 {type_id: (中文名, group_id)}。"""
+    result = _run_parallel(type_ids, _fetch_type, progress, "物品中文名")
+    return {tid: (name, gid) for tid, name, gid in result}
+
+
+def fetch_group_names(
+    group_ids: list[int], progress: Callable[[str, str], None] | None = None
+) -> dict[int, str]:
+    result = _run_parallel(group_ids, _fetch_group, progress, "组中文名")
+    return {gid: name for gid, name in result if name}
+
+
+class TypeNamesGetter(BaseGetter):
+    """全局任务：补物品中文名、group_id、组中文名。"""
+
+    task = "type_names"
+    default_ttl = 86400
+    requires_character = False
+    uses_esi = False  # 自己发 HTTP，不占 ESI 错误配额闸门
+
+    def fetch(self, client: EsiClient, character: Character | None) -> Any:  # pragma: no cover
+        return None
+
+    def convert(self, payload: Any, character: Character | None) -> list[dict[str, Any]]:  # pragma: no cover
+        return []
+
+    def persist(self, db: Session, character: Character | None, rows: list[dict[str, Any]]) -> int:
+        if not rows:
+            return 0
+        mapping = {int(r["type_id"]): r for r in rows}
+        written = 0
+        ids = list(mapping)
+        for start in range(0, len(ids), PERSIST_CHUNK):
+            part = ids[start : start + PERSIST_CHUNK]
+            for obj in db.execute(select(ItemType).where(ItemType.type_id.in_(part))).scalars():
+                row = mapping.get(obj.type_id) or {}
+                changed = False
+                name_zh = row.get("name_zh")
+                if name_zh and obj.name_zh != name_zh:
+                    obj.name_zh = name_zh
+                    changed = True
+                group_id = row.get("group_id")
+                if group_id and obj.group_id != group_id:
+                    obj.group_id = int(group_id)
+                    changed = True
+                group_zh = row.get("group_name_zh")
+                if group_zh and obj.group_name_zh != group_zh:
+                    obj.group_name_zh = group_zh
+                    changed = True
+                if changed:
+                    written += 1
+        db.flush()
+        return written
+
+    def _execute(
+        self,
+        db: Session,
+        client: EsiClient | None,
+        character: Character | None,
+        progress: Callable[[str, str], None] | None,
+    ) -> tuple[int, Any, str]:
+        types = missing_meta_types(db)
+        written = 0
+
+        # 第一步：先把 type 的中文名和 group_id 落库。
+        # 顺序很关键——组中文名要按 group_id 回填，而 group_id 此刻还只存在于内存里，
+        # 先写库再查组，否则 select(group_id in ...) 一条也命中不了。
+        if types:
+            if progress:
+                progress("info", f"需要补中文名的物品：{len(types)} 个")
+            meta = fetch_type_meta(types, progress)
+            rows = [
+                {"type_id": tid, "name_zh": name_zh, "group_id": group_id}
+                for tid, (name_zh, group_id) in meta.items()
+            ]
+            written += self.persist(db, None, rows)
+            db.flush()
+
+        # 第二步：此时 group_id 已经在库里了，再补组中文名
+        groups = missing_zh_groups(db)
+        if groups:
+            if progress:
+                progress("info", f"需要补中文名的组：{len(groups)} 个")
+            names = fetch_group_names(groups, progress)
+            for obj in db.execute(
+                select(ItemType).where(ItemType.group_id.in_(list(names)))
+            ).scalars():
+                name = names.get(obj.group_id)
+                if name and obj.group_name_zh != name:
+                    obj.group_name_zh = name
+                    written += 1
+            db.flush()
+
+        if not types and not groups:
+            return 0, None, "中文名已齐"
+
+        db.commit()
+        return written, None, f"补中文名 {written} 个（组 {len(groups)} 个）"
+
+
+__all__ = [
+    "TypeNamesGetter",
+    "missing_meta_types",
+    "missing_zh_groups",
+    "fetch_type_meta",
+    "fetch_group_names",
+]

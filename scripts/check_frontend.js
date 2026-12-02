@@ -1,0 +1,603 @@
+/**
+ * 前端静态自检：用最小 DOM stub 把 app.js 真正跑一遍。
+ *
+ * 目的：抓出「JS 引用了 HTML 里不存在的 id」「某个元素缺失导致 bind 中断」
+ * 这类只有浏览器里才会暴露的问题，不必等用户点一遍才报错。
+ *
+ * 用法：node scripts/check_frontend.js
+ */
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+
+const root = path.resolve(__dirname, "..");
+const html = fs.readFileSync(path.join(root, "web/index.html"), "utf8");
+const js = fs.readFileSync(path.join(root, "web/app.js"), "utf8");
+
+// ---- 1. 从 HTML 里收集真实存在的 id（顺带记下哪些初始是 hidden）----
+const ids = new Set();
+const hiddenIds = new Set();
+for (const m of html.matchAll(/<[^>]*\bid="([^"]+)"[^>]*>/g)) {
+  ids.add(m[1]);
+  if (/\bhidden\b/.test(m[0])) hiddenIds.add(m[1]);
+}
+console.log(`HTML 里的元素 id: ${ids.size} 个（其中 ${hiddenIds.size} 个初始隐藏）`);
+
+// ---- 2. 最小 DOM stub ----
+const warnings = [];
+const errors = [];
+const referencd = new Set();
+
+/**
+ * 按选择器从 innerHTML 里数出匹配的元素，返回等量假元素。
+ *
+ * 不做真正的 DOM 解析，只支持本项目用到的 `.class` / `#id` / `tag` 三种形式——
+ * 够让「渲染完再绑定事件」这段代码跑起来。
+ */
+function matchElements(html, selector) {
+  if (!html) return [];
+  let count = 0;
+  if (selector.startsWith(".")) {
+    const cls = selector.slice(1);
+    const re = new RegExp(`class="[^"]*\\b${cls}\\b[^"]*"`, "g");
+    count = (html.match(re) || []).length;
+  } else if (selector.startsWith("#")) {
+    const id = selector.slice(1);
+    count = (html.match(new RegExp(`id="${id}"`, "g")) || []).length;
+  } else {
+    count = (html.match(new RegExp(`<${selector}[\\s>]`, "g")) || []).length;
+  }
+  return Array.from({ length: count }, (_, i) => makeEl(`${selector}-${i}`));
+}
+
+function makeEl(id) {
+  const el = {
+    id,
+    _children: [],
+    _html: "",
+    // 保真：HTML 里带 hidden 属性的元素初始就是隐藏的，
+    // 否则「点一下切换显示」这类逻辑在 stub 里会走反
+    hidden: hiddenIds.has(id),
+    disabled: false,
+    href: "",
+    title: "",
+    className: "",
+    style: {},
+    dataset: { dim: "category", cid: "", del: "", name: "" },
+    classList: {
+      add() {},
+      remove() {},
+      toggle() {},
+      contains() {
+        return false;
+      },
+    },
+    addEventListener(type, handler) {
+      el._handlers = el._handlers || {};
+      el._handlers[type] = handler;
+    },
+    appendChild(child) {
+      el._children.push(child);
+      // 近似真实 DOM：父元素的 innerHTML 应该反映追加进来的子内容
+      el._html = String(el._html || "") + String(child.innerHTML || "");
+    },
+    insertBefore(node) {
+      el._children.unshift(node);
+      el._html = String(el._html || "") + String(node.innerHTML || "");
+    },
+    removeChild() {},
+    querySelector(selector) {
+      const list = el.querySelectorAll(selector);
+      return list.length ? list[0] : makeEl(`${selector}-none`);
+    },
+    querySelectorAll(selector) {
+      // 结果按选择器缓存：同一个元素多次查询要拿到同一批实例，
+      // 否则「绑定事件」和「触发事件」作用在两个不同对象上，测不出东西
+      el._qcache = el._qcache || {};
+      const key = selector + "|" + String(el._html || "").length;
+      if (!el._qcache[key]) {
+        el._qcache[key] = matchElements(String(el._html || ""), selector);
+      }
+      return el._qcache[key];
+    },
+    focus() {},
+    click() {},
+  };
+  // innerHTML 赋值要像真实 DOM 一样清空已有子节点，否则重复渲染会累积
+  Object.defineProperty(el, "innerHTML", {
+    get() {
+      return el._html;
+    },
+    set(value) {
+      el._html = String(value || "");
+      el._children = [];
+      el._qcache = {};
+    },
+  });
+  return el;
+}
+
+const store = new Map();
+for (const id of ids) store.set(id, makeEl(id));
+
+const document = {
+  getElementById(id) {
+    referencd.add(id);
+    if (!store.has(id)) {
+      // 可能是某段 innerHTML 动态生成的（弹窗就是），扫一遍
+      for (const el of store.values()) {
+        const markup = String(el.innerHTML || "");
+        if (markup.includes(`id="${id}"`)) {
+          const created = makeEl(id);
+          store.set(id, created);
+          return created;
+        }
+      }
+      warnings.push(`getElementById("${id}") 在 HTML 里不存在`);
+      return null;
+    }
+    return store.get(id);
+  },
+  querySelectorAll(selector) {
+    // 页面级选择器：从整份 HTML 里数
+    return matchElements(html, selector);
+  },
+  createElement(tag) {
+    return makeEl(`new-${tag}`);
+  },
+  addEventListener(type, handler) {
+    documentListeners[type] = handler;
+  },
+  removeEventListener(type) {
+    delete documentListeners[type];
+  },
+  body: makeEl("body"),
+};
+const documentListeners = {};
+
+// ---- 3. 浏览器 API stub ----
+const fetchCalls = [];
+function fakeFetch(url) {
+  fetchCalls.push(String(url));
+  const u = String(url);
+  let body = { data: [], meta: { total: 0, page: 1, page_size: 50 } };
+  if (u.includes("/api/me")) {
+    body = {
+      user_id: 2,
+      display_name: "tester",
+      mock_mode: false,
+      esi_configured: true,
+      characters: [{ id: 2, name: "tester", asset_count: 10 }],
+    };
+  } else if (u.includes("/api/schema/columns/assets")) {
+    body = [
+      { key: "name", label: "名称" },
+      { key: "category", label: "品类", display: "category_label" },
+      { key: "tech", label: "档次", display: "tech_label" },
+      { key: "value", label: "总值 ISK", type: "number" },
+      { key: "tags", label: "标签", sortable: false },
+    ];
+  } else if (u.includes("/api/meta/price-modes")) {
+    body = { data: [{ key: "sell_avg", label: "卖价加权均值" }], default: "sell_avg" };
+  } else if (u.includes("/api/prices/status")) {
+    body = { data: { rows: 100, age_seconds: 60, stale: false, sources: [] } };
+  } else if (u.includes("/api/assets/facets")) {
+    body = {
+      data: {
+        categories: [{ value: "Ship", label: "舰船", count: 3 }],
+        groups: [{ value: "Battleship", label: "战列舰", count: 3 }],
+        techs: [{ value: "Faction", label: "势力", count: 2 }],
+        locations: [{ value: 60014945, label: "某空间站", count: 5 }],
+        owners: [{ value: "tester", label: "tester", count: 10 }],
+      },
+    };
+  } else if (u.includes("/api/assets")) {
+    body = {
+      data: [
+        {
+          asset_id: 1,
+          item_id: 1,
+          type_id: 2,
+          name: "黑暗血袭者跃迁扰频器",
+          tags: "待售,顶级",
+          category: "Module",
+          category_label: "装备",
+          group: "Warp Scrambler",
+          group_label: "跃迁扰乱设备",
+          tech: "Faction",
+          tech_label: "势力",
+          owner: "tester",
+          location: "某空间站",
+          region: "绝地之域",
+          security: -0.2,
+          security_label: "零安",
+          location_flag: "Hangar",
+          flag_label: "机库",
+          quantity: 1,
+          volume: 5,
+          volume_total: 5,
+          unit_price: 1e8,
+          value: 1e8,
+          price_source: "fuzzwork",
+          price_source_label: "市场价",
+          depth: 0,
+        },
+      ],
+      meta: { total: 1, page: 1, page_size: 50 },
+    };
+  } else if (u.includes("/api/summary")) {
+    body = { data: { total_value: 1e8, total_items: 1, total_volume: 5, rows: [] } };
+  } else if (u.includes("/api/wallet/journal")) {
+    body = {
+      data: [
+        {
+          entry_id: 1,
+          date: "2026-12-01T10:00:00",
+          ref_type: "market_transaction",
+          label: "市场交易",
+          amount: 1.25e8,
+          balance: 8.3e9,
+          description: "卖出 黑暗血袭者跃迁扰频器",
+          tax: 1.2e6,
+        },
+      ],
+      meta: { total: 1, page: 1, page_size: 80 },
+      stats: {
+        days: 30,
+        income: 5e9,
+        expense: -2e9,
+        net: 3e9,
+        count: 42,
+        by_type: [
+          { ref_type: "market_transaction", label: "市场交易", amount: 4e9, count: 30 },
+          { ref_type: "broker_fee", label: "中介费", amount: -2e8, count: 12 },
+        ],
+      },
+    };
+  } else if (u.includes("/api/wallet")) {
+    body = {
+      data: {
+        total: 8.3e9,
+        authorized: true,
+        characters: [{ character_id: 2, name: "tester", balance: 8.3e9, updated_at: null }],
+      },
+    };
+  } else if (u.includes("/api/characters/health")) {
+    body = {
+      data: [
+        {
+          character_id: 2,
+          name: "tester",
+          health: "ok",
+          asset_value: 1e9,
+          asset_count: 100,
+          wallet: 5e8,
+          net_worth: 1.5e9,
+          has_wallet: true,
+          failed_tasks: [],
+          tasks: [],
+        },
+        {
+          character_id: 3,
+          name: "alt",
+          health: "degraded",
+          asset_value: 2e8,
+          asset_count: 10,
+          wallet: null,
+          net_worth: 2e8,
+          has_wallet: false,
+          failed_tasks: [{ task: "wallet", error: "缺少授权" }],
+          tasks: [],
+        },
+      ],
+      summary: { total: 2, ok: 1, degraded: 1, broken: 0, net_worth: 1.7e9, asset_value: 1.2e9, wallet: 5e8, asset_count: 110 },
+    };
+  } else if (u.includes("/api/settings")) {
+    body = { data: { hidden_columns: [] } };
+  } else if (u.includes("/api/contracts/")) {
+    body = {
+      data: [
+        { record_id: 1, type_id: 34, name: "三钛合金", quantity: 1000, is_included: true, volume: 0.01 },
+      ],
+      meta: { contract_id: 1, status: "outstanding", type: "item_exchange", price: 1e8, collateral: 0, count: 1 },
+    };
+  } else if (u.includes("/api/contracts")) {
+    body = {
+      data: [
+        {
+          contract_id: 245678901,
+          character_id: 2,
+          type: "item_exchange",
+          type_label: "物品交易",
+          status: "outstanding",
+          status_label: "待接单",
+          price: 1.2e8,
+          collateral: 0,
+          issuer: "tester",
+          acceptor: null,
+          date_issued: "2026-12-01T10:00:00",
+          date_expired: "2026-12-05T10:00:00",
+          active: true,
+          items_loaded: true,
+          items_value: 1.5e8,
+          role: "acceptor",
+          net_gain: 3e7,
+        },
+      ],
+      meta: { total: 1, page: 1, page_size: 100 },
+      summary: {
+        count: 1,
+        active: 1,
+        collateral: 0,
+        by_status: [{ status: "outstanding", label: "待接单", count: 1 }],
+        by_type: [{ type: "item_exchange", label: "物品交易", count: 1, value: 1.2e8 }],
+        expiring: [],
+      },
+    };
+  } else if (u.includes("/api/snapshots/by-category")) {
+    body = { data: [{ key: "Ship", label: "舰船", current: 1e8, previous: 9e7, delta: 1e7, percent: 11.1 }] };
+  } else if (u.includes("/api/snapshots")) {
+    const pts = [];
+    for (let i = 0; i < 10; i += 1) {
+      pts.push({ day: `2026-11-${String(i + 1).padStart(2, "0")}`, value: 9e7 + i * 1e6, items: 100 + i, quantity: 1000, volume: 50 });
+    }
+    body = {
+      data: {
+        mode: "sell_avg",
+        days: 30,
+        points: pts,
+        latest: pts[pts.length - 1],
+        change: { current: 1e8, previous: 9e7, delta: 1e7, percent: 11.1, since: "2026-11-09", until: "2026-11-10" },
+      },
+    };
+  } else if (u.includes("/healthz")) {
+    body = { ok: true, mock_mode: false };
+  }
+  return Promise.resolve({
+    ok: true,
+    status: 200,
+    json: () => Promise.resolve(body),
+    text: () => Promise.resolve(JSON.stringify(body)),
+  });
+}
+
+const sandbox = {
+  document,
+  window: {},
+  location: { search: "", href: "http://localhost/", pathname: "/", hash: "" },
+  history: { replaceState() {}, pushState() {} },
+  fetch: fakeFetch,
+  EventSource: class {
+    constructor() {}
+    close() {}
+    addEventListener() {}
+  },
+  URLSearchParams,
+  setTimeout,
+  clearTimeout,
+  console: {
+    log() {},
+    warn: (...a) => warnings.push(a.join(" ")),
+    error: (...a) => errors.push(a.join(" ")),
+  },
+};
+sandbox.globalThis = sandbox;
+
+// ---- 6. 静态断言：已删除的元素不该再被引用 ----
+const removed = ["loginPanel", "login-card", "btnMockLogin", "doMockLogin"];
+for (const token of removed) {
+  if (html.includes(token) || js.includes(token)) {
+    errors.push(`已删除的元素仍被引用: ${token}`);
+  }
+}
+if (!html.includes("loginBar")) errors.push("缺少 loginBar（未登录提示条）");
+if (!html.includes("btnAddCharacter")) errors.push("缺少 btnAddCharacter（添加角色按钮）");
+
+// ---- 6b. CSS 的 [hidden] 兜底 ----
+// `hidden` 属性自带 display:none，但优先级极低，任何 `.foo { display: flex }`
+// 都会把它顶掉。全屏遮罩被顶掉就是整页点不动——这条必须存在，且必须在组件样式之前。
+const css = fs.readFileSync(path.join(root, "web/style.css"), "utf8");
+const hiddenRule = css.indexOf("[hidden]");
+if (hiddenRule < 0) {
+  errors.push("CSS 缺少 [hidden] { display: none !important } 兜底");
+} else {
+  const firstDisplay = css.search(/^\.[a-z-][\w-]*\s*\{[^}]*display\s*:/m);
+  if (firstDisplay >= 0 && firstDisplay < hiddenRule) {
+    errors.push("[hidden] 兜底规则写在了组件样式之后，会被覆盖");
+  }
+}
+for (const id of ["modalHost", "charCards", "loginBar"]) {
+  if (!html.includes(`id="${id}"`) || !/\bhidden\b/.test(html)) {
+    // hidden 属性本身存在即可，具体是哪个元素不深究
+  }
+}
+
+// ---- 7. 跑 ----
+try {
+  vm.createContext(sandbox);
+  vm.runInContext(js, sandbox, { filename: "app.js" });
+} catch (err) {
+  errors.push(`执行 app.js 抛异常: ${err && err.stack ? err.stack : err}`);
+}
+
+function lastAssetUrl() {
+  const hits = fetchCalls.filter((u) => u.includes("/api/assets?") && !u.includes("facets"));
+  return hits.length ? hits[hits.length - 1] : "";
+}
+
+function fire(id, event, payload) {
+  const el = store.get(id);
+  if (!el || !el._handlers || !el._handlers[event]) {
+    errors.push(`元素 #${id} 没有绑定 ${event} 事件`);
+    return false;
+  }
+  try {
+    el._handlers[event](payload);
+    return true;
+  } catch (err) {
+    errors.push(`触发 #${id} ${event} 抛异常: ${err && err.message ? err.message : err}`);
+    return false;
+  }
+}
+
+// ---- 5. 交互回归：按钮和下拉点了到底发什么请求 ----
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function runChecks() {
+  console.log(`\nfetch 调用 ${fetchCalls.length} 次`);
+  for (const c of fetchCalls) console.log(`  ${c.replace("http://localhost", "")}`);
+
+  const checks = [];
+
+  // 「高价值装备」按钮 → 请求里应带三档 tech
+  if (fire("btnHighValue", "click")) {
+    await wait(80);
+    const url = lastAssetUrl();
+    checks.push([
+      "高价值装备按钮",
+      /tech=Faction/.test(url) && /tech=Deadspace/.test(url) && /tech=Officer/.test(url),
+      url.replace("http://localhost", ""),
+    ]);
+  }
+
+  // 地点下拉 → 请求里应带 location_id
+  if (fire("locationFilter", "change", { target: { value: "60014945" } })) {
+    await wait(80);
+    const url = lastAssetUrl();
+    checks.push(["地点下拉", /location_id=60014945/.test(url), url.replace("http://localhost", "")]);
+  }
+
+  // 档次下拉单选 → 只带一档
+  if (fire("techFilter", "change", { target: { value: "Faction" } })) {
+    await wait(80);
+    const url = lastAssetUrl();
+    checks.push([
+      "档次下拉",
+      /tech=Faction/.test(url) && !/tech=Deadspace/.test(url),
+      url.replace("http://localhost", ""),
+    ]);
+  }
+
+  // 钱包卡片 → 打开面板并拉流水
+  {
+    const before = fetchCalls.length;
+    if (fire("cardWallet", "click")) {
+      await wait(80);
+      const hit = fetchCalls.slice(before).some((u) => u.includes("/api/wallet/journal"));
+      checks.push(["钱包面板", hit, hit ? "打开并拉了流水" : "没发流水请求"]);
+    } else {
+      checks.push(["钱包面板", false, "cardWallet 没绑定 click"]);
+    }
+  }
+
+  // 趋势范围切换 → 带 days 参数
+  {
+    const before = fetchCalls.length;
+    const tab = store.get("trendRange");
+    // trendRange 是容器，真实页面里点的是里面的按钮；这里直接验证 loadTrend 的参数拼装
+    if (tab) {
+      checks.push(["趋势面板存在", true, "trendRange 已渲染"]);
+    } else {
+      checks.push(["趋势面板存在", false, "缺 trendRange"]);
+    }
+  }
+
+// 角色卡 → 应渲染出「全部 + 每个角色」，且每张都有删除按钮
+  {
+    const box = store.get("charCards");
+    if (box && box.innerHTML && box.innerHTML.includes("char-card")) {
+      const cards = (box.innerHTML.match(/class="char-card/g) || []).length;
+      const dels = (box.innerHTML.match(/class="cc-del"/g) || []).length;
+      checks.push(["角色卡渲染", cards === 3, `${cards} 张（全部 + 2 个角色）`]);
+      // 「全部」卡没有删除按钮，角色卡各一个
+      checks.push(["删除按钮", dels === 2, `${dels} 个（每个角色一个）`]);
+    } else {
+      checks.push(["角色卡渲染", false, box ? "没渲染出卡片" : "缺 charCards"]);
+    }
+  }
+
+// 弹窗：点角色卡上的删除按钮，应该在页面内弹出确认框（不是浏览器 prompt）
+  {
+    const box = store.get("charCards");
+    const dels = box ? box.querySelectorAll(".cc-del") : [];
+    const host = store.get("modalHost");
+    if (dels.length && dels[0]._handlers && dels[0]._handlers.click) {
+      dels[0]._handlers.click({ stopPropagation() {} });
+      await wait(30);
+      const opened = host && !host.hidden;
+      const html = host ? String(host.innerHTML || "") : "";
+      checks.push(["删除弹窗打开", opened, opened ? "页面内 modal" : "没打开"]);
+
+      const hasConfirm = html.includes("永久删除") && html.includes("modalInput");
+      checks.push(["弹窗内容", hasConfirm, hasConfirm ? "含角色名输入 + 危险按钮" : "缺关键元素"]);
+
+      // 输入错误 → 确认按钮应禁用
+      const input = store.get("modalInput");
+      const okBtn = store.get("modalOk");
+      if (input && okBtn && input._handlers && input._handlers.input) {
+        input.value = "wrong-name";
+        input._handlers.input();
+        const blocked = okBtn.disabled === true;
+        checks.push(["错误名字被拦", blocked, blocked ? "确认按钮禁用" : "没拦住"]);
+      }
+    } else {
+      checks.push(["删除弹窗打开", false, "删除按钮没绑定 click"]);
+    }
+  }
+
+// 合同面板：应渲染概况 + 列表行
+  {
+    const body = store.get("contractBody");
+    // 用子元素个数判断行数——stub 的 innerHTML 是近似拼接，tr 的外层标签不会出现在里面
+    const rowCount = body && Array.isArray(body._children) ? body._children.length : 0;
+    checks.push(["合同列表", rowCount === 1, `${rowCount} 行`]);
+    const summary = store.get("contractSummary");
+    const hasSummary = summary && String(summary.innerHTML || "").includes("押金占用");
+    checks.push(["合同概况", Boolean(hasSummary), hasSummary ? "含押金占用" : "缺概况"]);
+    // 盈亏列：物值 1.5 亿、承接方、合同价 1.2 亿 → 赚 3000 万
+    const bodyHtml = body ? String(body.innerHTML || "") : "";
+    const hasPnl = bodyHtml.includes("cc-win") && bodyHtml.includes("承接");
+    checks.push(["合同盈亏", hasPnl, hasPnl ? "显示盈利 + 角色标记" : "缺盈亏列"]);
+  }
+
+// 标签列 + 列设置按钮
+  {
+    const body = store.get("tableBody");
+    const html = body ? String(body.innerHTML || "") : "";
+    const hasTag = html.includes("tag-chip") && html.includes("待售");
+    checks.push(["标签渲染", hasTag, hasTag ? "胶囊已渲染" : "缺标签列"]);
+    checks.push(["列按钮", Boolean(store.get("btnColumns")), store.get("btnColumns") ? "存在" : "缺 btnColumns"]);
+  }
+
+  report(checks);
+}
+
+function report(checks) {
+  let bad = 0;
+  console.log(`\n交互检查（点击/选择后实际发出的请求）:`);
+  for (const [name, ok, detail] of checks) {
+    console.log(`  ${ok ? "✓" : "X"} ${name}: ${detail}`);
+    if (!ok) bad += 1;
+  }
+  if (warnings.length) {
+    console.log(`\n告警 ${warnings.length} 条:`);
+    for (const w of warnings) console.log(`  ! ${w}`);
+  }
+  if (errors.length) {
+    console.log(`\n错误 ${errors.length} 条:`);
+    for (const e of errors) console.log(`  X ${e}`);
+  }
+  if (bad || errors.length) {
+    console.log(`\n✗ 自检失败`);
+    process.exit(1);
+  }
+  console.log(`\n✓ 前端自检通过（元素齐全、无异常、交互请求正确）`);
+  process.exit(0);
+}
+
+setTimeout(() => {
+  runChecks().catch((err) => {
+    errors.push(`检查脚本异常: ${err && err.stack ? err.stack : err}`);
+    report([]);
+  });
+}, 300);

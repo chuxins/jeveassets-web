@@ -1,0 +1,1 @@
+"""getters 包：每个抓取任务一个类，与上游 io/esi/Esi*Getter 一一对应。"""

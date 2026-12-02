@@ -1,0 +1,1703 @@
+// jeve-web P0 前端：零构建 ES Module SPA。
+// 表头/筛选项/汇总维度全部由服务端元数据驱动（/api/schema/columns/assets 等）。
+
+const state = {
+  me: null,
+  columns: [],
+  visibleColumns: [],
+  settings: {},
+  facets: { categories: [], groups: [], techs: [], locations: [], owners: [] },
+  characterId: "",
+  q: "",
+  category: "",
+  tech: [], // 装备档次：Faction / Deadspace / Officer / Tech II ...
+  collapse: true, // 折叠舰船/容器里的子项
+  locationId: "",
+  mode: "sell_avg",
+  sort: "value",
+  order: "desc",
+  page: 1,
+  pageSize: 50,
+  total: 0,
+  summaryDim: "category",
+  trendDays: 30,
+  trend: null,
+  walletDays: 30,
+  excludeTransfers: false,
+  health: {},
+  charRows: [],
+  contractFilter: "active",
+  loading: false,
+};
+
+const $ = (id) => document.getElementById(id);
+
+// ---------- 工具 ----------
+const NUM_KEYS = new Set(["quantity", "volume_total", "unit_price", "value", "security", "depth"]);
+
+function fmtNum(v) {
+  const n = Number(v || 0);
+  if (!Number.isFinite(n)) return "—";
+  if (Math.abs(n) >= 1e9) return (n / 1e9).toFixed(2) + "B";
+  if (Math.abs(n) >= 1e6) return (n / 1e6).toFixed(2) + "M";
+  if (Math.abs(n) >= 1e3) return (n / 1e3).toFixed(1) + "K";
+  return n.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
+}
+
+function fmtInt(v) {
+  return Number(v || 0).toLocaleString("zh-CN");
+}
+
+function fmtSec(v) {
+  if (v === null || v === undefined) return "";
+  const n = Number(v);
+  return n.toFixed(2);
+}
+
+async function api(path, options = {}) {
+  const resp = await fetch(path, { credentials: "same-origin", ...options });
+  if (resp.status === 401) {
+    showLogin();
+    throw new Error("unauthorized");
+  }
+  if (!resp.ok) {
+    let detail = resp.statusText;
+    try {
+      const body = await resp.json();
+      if (Array.isArray(body.detail)) {
+        // FastAPI 校验错误：[{loc:["query","page"], msg:"..."}] → "page: 必须 ≥ 1"
+        detail = body.detail
+          .map((d) => `${(d.loc || []).slice(1).join(".") || "参数"}: ${d.msg || ""}`)
+          .join("；");
+      } else if (body.detail) {
+        detail = body.detail;
+      } else if (body?.error?.message) {
+        detail = body.error.message;
+      } else {
+        detail = JSON.stringify(body).slice(0, 200);
+      }
+    } catch (_) {
+      /* 非 JSON 响应，保留 statusText */
+    }
+    throw new Error(`${resp.status} ${detail}`);
+  }
+  return resp.json();
+}
+
+// ---------- 登录 ----------
+function showLogin(hint = "") {
+  $("loginBar").hidden = false;
+  $("app").hidden = true;
+  $("charCards").hidden = true;
+  $("btnAddCharacter").hidden = true;
+  if (hint) $("loginHint").textContent = hint;
+}
+
+/**
+ * 未登录时探测一下后端状态，把提示写得更具体。
+ * 真实 ESI 模式下直接引导去授权；Mock 模式下额外提示可以用 /auth/mock。
+ */
+async function probeLoginOptions() {
+  try {
+    const health = await api("/healthz");
+    state.health = health;
+    $("loginHint").textContent = health.mock_mode
+      ? "未登录 · Mock 模式（可直接用演示数据）"
+      : "未登录 · 需要 EVE 角色授权";
+  } catch (_) {
+    /* 探测失败就按默认显示 */
+  }
+}
+
+async function doLogout() {
+  await api("/auth/logout", { method: "POST" });
+  state.me = null;
+  $("btnAddCharacter").hidden = true;
+  showLogin();
+}
+
+// ---------- 启动 ----------
+async function boot() {
+  const loginError = new URLSearchParams(location.search).get("login_error");
+  try {
+    state.me = await api("/api/me");
+  } catch (_) {
+    showLogin(loginError ? `登录失败：${loginError}` : "");
+    await probeLoginOptions();
+    if (loginError) {
+      // 清掉地址栏上的错误，避免刷新后又弹一次
+      const url = new URL(location.href);
+      url.searchParams.delete("login_error");
+      history.replaceState(null, "", url.pathname + url.search + url.hash);
+    }
+    return;
+  }
+  $("loginBar").hidden = true;
+  $("app").hidden = false;
+  $("btnLogout").hidden = false;
+  // 已登录时顶部显示「＋ 添加角色」，走同一个 /auth/login（会再授权一个角色）
+  $("btnAddCharacter").hidden = !state.me.esi_configured;
+  $("brandSub").textContent = state.me.mock_mode
+    ? "演示模式（Mock 数据，未连接 ESI）"
+    : `已连接 ESI · ${state.me.characters.length} 个角色`;
+
+  $("btnEsiLogin").hidden = state.me.esi_configured ? false : true;
+  if (!state.me.esi_configured) {
+    $("loginHint").textContent = "未配置 ESI_CLIENT_ID/SECRET，只能使用演示数据。";
+  }
+
+  state.columns = await api("/api/schema/columns/assets");
+  await loadSettings(); // 先拿界面偏好，才有 visibleColumns
+  await loadPriceModes();
+  await loadPriceHealth();
+  await loadViews();
+  await loadHealth();
+  await loadFacets();
+  renderOwnerSelect();
+  renderHead();
+  await refresh();
+  if (!state.me.characters.length) {
+    pushLog("warn", "还没有角色，点「更新数据」或先载入演示数据。");
+  }
+}
+
+function renderOwnerSelect() {
+  const select = $("ownerSelect");
+  const characters = state.me?.characters || [];
+  select.innerHTML = "";
+  const all = document.createElement("option");
+  all.value = "";
+  all.textContent = `全部（${characters.length}）`;
+  select.appendChild(all);
+  const health = state.health || {};
+  for (const c of characters) {
+    const opt = document.createElement("option");
+    opt.value = String(c.id);
+    const h = health[c.id];
+    // 有角色出问题时在名字后面标一下，多角色时不用挨个点开看
+    const mark = h === "broken" ? " ⛔" : h === "degraded" ? " ⚠" : "";
+    opt.textContent = `${c.name} · ${fmtInt(c.asset_count)} 项${mark}`;
+    if (h === "degraded" || h === "broken") opt.title = "这个角色有任务失败，点开看日志";
+    select.appendChild(opt);
+  }
+  select.value = state.characterId;
+}
+
+/** 拉各角色健康状态，喂给角色下拉做标记。失败就当全都正常。 */
+async function loadHealth() {
+  try {
+    const body = await api("/api/characters/health");
+    const map = {};
+    for (const row of body.data || []) map[row.character_id] = row.health;
+    state.health = map;
+  } catch (_) {
+    state.health = {};
+  }
+}
+
+// ---------- 元数据 ----------
+async function loadPriceModes() {
+  const sel = $("priceMode");
+  try {
+    const body = await api("/api/meta/price-modes");
+    sel.innerHTML = "";
+    for (const m of body.data) {
+      const opt = document.createElement("option");
+      opt.value = m.key;
+      opt.textContent = m.label;
+      sel.appendChild(opt);
+    }
+    if (!body.data.some((m) => m.key === state.mode)) state.mode = body.default;
+  } catch (_) {
+    // 元数据拿不到就退回最小集合，别让下拉空着
+    sel.innerHTML = '<option value="sell_avg">卖价均值</option><option value="sell_max">卖价最高</option>';
+  }
+  sel.value = state.mode;
+}
+
+async function loadPriceHealth() {
+  try {
+    const body = await api("/api/prices/status");
+    state.priceHealth = body.data;
+    const d = body.data;
+    if (!d || !d.rows) {
+      $("brandSub").textContent += " · 尚无市场价，全部按底价估值";
+      return;
+    }
+    const age = d.age_seconds;
+    const ageText = age === null || age === undefined
+      ? "未知"
+      : age < 3600 ? `${Math.round(age / 60)} 分钟前` : `${(age / 3600).toFixed(1)} 小时前`;
+    $("brandSub").textContent += ` · 市价更新于 ${ageText}${d.stale ? "（已过期）" : ""}`;
+  } catch (_) {
+    /* 价格状态拿不到不影响主流程 */
+  }
+}
+
+async function loadFacets() {
+  const params = new URLSearchParams();
+  if (state.characterId) params.set("character_id", state.characterId);
+  try {
+    const body = await api("/api/assets/facets?" + params.toString());
+    state.facets = body.data;
+  } catch (_) {
+    state.facets = { categories: [], groups: [], locations: [], owners: [] };
+  }
+  renderCategoryList();
+  renderLocationSelect();
+  renderTechSelect();
+}
+
+function renderCategoryList() {
+  const ul = $("categoryList");
+  ul.innerHTML = "";
+  const items = [{ value: "", label: "全部类别", count: state.total }, ...state.facets.categories.slice(0, 14)];
+  for (const item of items) {
+    const li = document.createElement("li");
+    if ((item.value || "") === state.category) li.classList.add("active");
+    li.innerHTML = `<span>${escapeHtml(item.label || "（未知）")}</span><span class="val">${fmtInt(item.count)}</span>`;
+    li.addEventListener("click", () => {
+      state.category = item.value || "";
+      state.page = 1;
+      refresh();
+    });
+    ul.appendChild(li);
+  }
+}
+
+function renderLocationSelect() {
+  const select = $("locationFilter");
+  const current = select.value;
+  select.innerHTML = `<option value="">全部地点</option>`;
+  for (const loc of state.facets.locations.slice(0, 60)) {
+    const opt = document.createElement("option");
+    opt.value = String(loc.value ?? "");
+    opt.textContent = `${loc.label} (${fmtInt(loc.count)})`;
+    select.appendChild(opt);
+  }
+  select.value = current || state.locationId;
+}
+
+/** 装备档次下拉：势力 / 死亡空间 / 官员 / T2…… 挑高价值装备用。 */
+function renderTechSelect() {
+  const select = $("techFilter");
+  if (!select) return; // 旧缓存页面可能没有这个元素
+  select.innerHTML = `<option value="">全部档次</option>`;
+  for (const t of state.facets.techs || []) {
+    const opt = document.createElement("option");
+    opt.value = String(t.value);
+    opt.textContent = `${t.label} (${fmtInt(t.count)})`;
+    select.appendChild(opt);
+  }
+  select.value = state.tech.length === 1 ? state.tech[0] : "";
+  const btn = $("btnHighValue");
+  if (btn) btn.classList.toggle("active", state.tech.length > 1);
+}
+
+// ---------- 表格 ----------
+function renderHead() {
+  const tr = $("tableHead");
+  tr.innerHTML = "";
+  // 用可见列而不是全部列——用户可以在「列」里隐藏不关心的
+  for (const col of state.visibleColumns || state.columns) {
+    const th = document.createElement("th");
+    th.textContent = col.label;
+    if (NUM_KEYS.has(col.key)) th.classList.add("num");
+    if (col.width) th.style.width = col.width + "px";
+    const sortKey = sortKeyOf(col.key);
+    if (col.sortable === false) th.classList.add("nosort");
+    if (sortKey && sortKey === state.sort) {
+      th.classList.add("sorted");
+      th.textContent = col.label + (state.order === "desc" ? " ↓" : " ↑");
+    }
+    th.addEventListener("click", () => {
+      if (!sortKey || col.sortable === false) return;
+      if (state.sort === sortKey) {
+        state.order = state.order === "desc" ? "asc" : "desc";
+      } else {
+        state.sort = sortKey;
+        state.order = "desc";
+      }
+      state.page = 1;
+      refresh();
+    });
+    tr.appendChild(th);
+  }
+}
+
+const SORT_KEY_MAP = { volume_total: "volume", location_flag: "flag", custom_name: "name" };
+function sortKeyOf(key) {
+  if (SORT_KEY_MAP[key]) return SORT_KEY_MAP[key];
+  return ["name", "category", "group", "owner", "location", "region", "security", "quantity", "value", "type_id", "item_id", "flag"].includes(key)
+    ? key
+    : null;
+}
+
+/** 折叠状态：item_id → 已插入的子行元素数组 */
+const expandedRoots = new Map();
+
+function renderRow(row) {
+  const tr = document.createElement("tr");
+  if (row.depth > 0) tr.classList.add("child");
+  for (const col of state.visibleColumns || state.columns) {
+    const td = document.createElement("td");
+    // 显示列：品类/位置/价格来源这类值列存英文，展示走 *_label
+    const showKey = col.display && row[col.display] !== undefined && row[col.display] !== "" ? col.display : col.key;
+    const value = row[showKey];
+    if (NUM_KEYS.has(col.key)) td.classList.add("num");
+    if (col.key === "name") td.classList.add("name");
+    if (col.key === "value") td.classList.add("value");
+    if (col.key === "tags") {
+      // 标签是本地可编辑数据，单独渲染成可点的胶囊
+      renderTagCell(td, row);
+      tr.appendChild(td);
+      continue;
+    }
+    if (showKey !== col.key) {
+      td.textContent = value === null || value === undefined ? "" : String(value);
+    } else if (col.key === "volume_total" || col.key === "unit_price" || col.key === "value") {
+      td.textContent = fmtNum(value);
+    } else if (col.key === "quantity") {
+      td.textContent = fmtInt(value);
+    } else if (col.key === "security") {
+      td.textContent = fmtSec(value);
+    } else if (col.key === "depth") {
+      td.textContent = String(value ?? 0);
+    } else {
+      td.textContent = value === null || value === undefined ? "" : String(value);
+    }
+    td.title = td.textContent;
+    tr.appendChild(td);
+  }
+  return tr;
+}
+
+/** 标签单元格：平时显示胶囊，点一下变输入框，回车或失焦保存。 */
+function renderTagCell(td, row) {
+  td.classList.add("tags-cell");
+  const tags = String(row.tags || "").split(",").filter(Boolean);
+  td.innerHTML = tags.length
+    ? tags.map((t) => `<span class="tag-chip">${escapeHtml(t)}</span>`).join("")
+    : `<span class="tag-empty">+</span>`;
+  td.title = tags.length ? `点击编辑：${tags.join(", ")}` : "点击添加标签";
+  td.addEventListener("click", (e) => {
+    e.stopPropagation();
+    startTagEdit(td, row);
+  });
+}
+
+function startTagEdit(td, row) {
+  if (td.querySelector("input")) return;
+  const original = String(row.tags || "");
+  td.innerHTML = "";
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "tag-input";
+  input.value = original;
+  input.placeholder = "用逗号分隔，如：待售,顶级";
+  td.appendChild(input);
+  input.focus();
+  input.select();
+
+  let done = false;
+  const finish = async (commit) => {
+    if (done) return;
+    done = true;
+    const next = commit ? input.value.trim() : original;
+    if (next === original) {
+      renderTagCell(td, row);
+      return;
+    }
+    try {
+      const body = await api(`/api/assets/${row.asset_id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tags: next || null }),
+      });
+      row.tags = body.data.tags || "";
+      renderTagCell(td, row);
+      // 标签变了要重拉 facets，否则左边的标签筛选条件还是旧的
+      loadFacets().catch(() => {});
+    } catch (err) {
+      pushLog("error", `保存标签失败：${err.message || err}`);
+      renderTagCell(td, row);
+    }
+  };
+
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      finish(true);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      finish(false);
+    }
+  });
+  input.addEventListener("blur", () => finish(true));
+  input.addEventListener("click", (e) => e.stopPropagation());
+}
+
+/** 给「里面有东西」的行（舰船/容器）加一个展开按钮。 */
+function attachExpander(tr, row) {
+  const td = tr.querySelector("td.name");
+  if (!td) return;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "expander";
+  btn.textContent = expandedRoots.has(row.item_id) ? "▾" : "▸";
+  btn.title = `里面装了 ${row.children_count} 件，合计 ${fmtNum(row.children_value)} ISK`;
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleRoot(row, tr, btn);
+  });
+  td.insertBefore(btn, td.firstChild);
+  // 摘要挂在名字后面，折叠时也能看出里面值多少钱
+  const hint = document.createElement("small");
+  hint.className = "child-hint";
+  hint.textContent = ` +${fmtInt(row.children_count)} 件 · ${fmtNum(row.children_value)}`;
+  hint.title = hint.textContent;
+  td.appendChild(hint);
+}
+
+async function toggleRoot(row, tr, btn) {
+  const id = row.item_id;
+  if (expandedRoots.has(id)) {
+    for (const el of expandedRoots.get(id)) el.remove();
+    expandedRoots.delete(id);
+    btn.textContent = "▸";
+    return;
+  }
+  btn.textContent = "…";
+  btn.disabled = true;
+  try {
+    const params = queryParams({ root_id: id, collapse: "false", page: 1, page_size: 500 });
+    const body = await api("/api/assets?" + params.toString());
+    const made = [];
+    let anchor = tr;
+    for (const child of body.data) {
+      const ctr = renderRow(child);
+      ctr.classList.add("child", "expanded-child");
+      for (const td of ctr.children) td.style.paddingLeft = "26px";
+      anchor.parentNode.insertBefore(ctr, anchor.nextSibling);
+      anchor = ctr;
+      made.push(ctr);
+    }
+    expandedRoots.set(id, made);
+    btn.textContent = "▾";
+  } catch (err) {
+    btn.textContent = "▸";
+    pushLog("error", `展开失败：${err.message || err}`);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function renderRows(rows) {
+  const tbody = $("tableBody");
+  tbody.innerHTML = "";
+  expandedRoots.clear();
+  $("emptyState").hidden = rows.length > 0;
+  for (const row of rows) {
+    const tr = renderRow(row);
+    if (row.children_count > 0) attachExpander(tr, row);
+    tbody.appendChild(tr);
+  }
+}
+
+// ---------- 自定义列 ----------
+async function loadSettings() {
+  try {
+    const body = await api("/api/settings");
+    state.settings = body.data || {};
+  } catch (_) {
+    state.settings = {};
+  }
+  applyColumnVisibility();
+}
+
+/** 按用户的隐藏列表过滤 state.columns，再重建表头。 */
+function applyColumnVisibility() {
+  const hidden = new Set((state.settings && state.settings.hidden_columns) || []);
+  state.visibleColumns = state.columns.filter((c) => !hidden.has(c.key));
+  renderHead();
+}
+
+async function editColumns() {
+  const hidden = new Set((state.settings && state.settings.hidden_columns) || []);
+  const boxes = state.columns
+    .map(
+      (c) => `
+      <label class="col-option">
+        <input type="checkbox" data-col="${c.key}" ${hidden.has(c.key) ? "" : "checked"} />
+        <span>${escapeHtml(c.label)}</span>
+      </label>`
+    )
+    .join("");
+
+  const picked = await showModal({
+    title: "显示哪些列",
+    html: `
+      <p class="modal-note">取消勾选就隐藏。设置保存在你自己的账号上，换角色也生效。</p>
+      <div class="col-grid">${boxes}</div>`,
+    confirmText: "应用",
+    collect: (host) => {
+      const result = [];
+      for (const box of host.querySelectorAll("input[data-col]")) {
+        if (!box.checked) result.push(box.dataset.col);
+      }
+      return result;
+    },
+  });
+  if (!picked) return;
+
+  // 至少要留一列，否则表格会变成空壳
+  if (picked.length >= state.columns.length) {
+    pushLog("warn", "至少保留一列");
+    return;
+  }
+  try {
+    const body = await api("/api/settings", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ hidden_columns: picked }),
+    });
+    state.settings = body.data || {};
+    applyColumnVisibility();
+    // 表头变了，行也要按新列重画
+    refresh();
+    pushLog("ok", picked.length ? `已隐藏 ${picked.length} 列` : "已显示全部列");
+  } catch (err) {
+    pushLog("error", `保存列设置失败：${err.message || err}`);
+  }
+}
+
+// ---------- 汇总 ----------
+async function loadSummary() {
+  const params = new URLSearchParams({ by: state.summaryDim, mode: state.mode });
+  if (state.characterId) params.set("character_id", state.characterId);
+  const body = await api("/api/summary?" + params.toString());
+  const data = body.data;
+
+  $("statValue").textContent = fmtNum(data.total_value);
+  $("statItems").textContent = fmtInt(data.total_items);
+  $("statVolume").textContent = fmtNum(data.total_volume);
+  const top = data.rows[0];
+  $("statTop").textContent = top ? top.label : "—";
+  $("statTopShare").textContent = top ? `${(top.share * 100).toFixed(1)}%` : "";
+
+  const ul = $("summaryList");
+  ul.innerHTML = "";
+  const max = Math.max(...data.rows.map((r) => r.value), 1);
+  for (const row of data.rows.slice(0, 12)) {
+    const li = document.createElement("li");
+    const pct = Math.max(2, (row.value / max) * 100);
+    li.innerHTML = `
+      <span title="${escapeHtml(row.label)}">${escapeHtml(truncate(row.label, 18))}</span>
+      <span class="val">${fmtNum(row.value)}</span>
+      <span class="bar"><i style="width:${pct}%"></i></span>`;
+    li.addEventListener("click", () => {
+      if (state.summaryDim === "category") {
+        state.category = row.key;
+        state.page = 1;
+        refresh();
+      }
+    });
+    ul.appendChild(li);
+  }
+}
+
+// ---------- 数据加载 ----------
+function queryParams(extra = {}) {
+  const params = new URLSearchParams();
+  if (state.characterId) params.set("character_id", state.characterId);
+  if (state.q) params.set("q", state.q);
+  if (state.category) params.set("category", state.category);
+  // tech 是多值：tech=Faction&tech=Deadspace
+  for (const t of state.tech || []) params.append("tech", t);
+  if (state.locationId) params.set("location_id", state.locationId);
+  if (!state.collapse) params.set("collapse", "false");
+  params.set("mode", state.mode);
+  params.set("sort", state.sort);
+  params.set("order", state.order);
+  for (const [k, v] of Object.entries(extra)) params.set(k, v);
+  return params;
+}
+
+async function loadAssets() {
+  // 分页参数先钳制：HTML 里 select 空值 / URL 里缺参数都可能算出 0 或 NaN
+  state.page = Math.max(1, Number(state.page) || 1);
+  state.pageSize = Math.min(500, Math.max(1, Number(state.pageSize) || 50));
+  const params = queryParams({ page: state.page, page_size: state.pageSize });
+  const body = await api("/api/assets?" + params.toString());
+  state.total = body.meta.total;
+  renderRows(body.data);
+  const pages = Math.max(1, Math.ceil(state.total / state.pageSize));
+  $("pageInfo").textContent = `第 ${state.page} / ${pages} 页 · 共 ${fmtInt(state.total)} 行`;
+  $("btnPrev").disabled = state.page <= 1;
+  $("btnNext").disabled = state.page >= pages;
+  $("btnExport").href = "/api/exports/assets.csv?" + queryParams().toString();
+}
+
+async function refresh() {
+  if (state.loading) return;
+  state.loading = true;
+  try {
+    renderHead();
+    // 用 allSettled：汇总挂了也要让表格正常显示，别一个请求失败拖垮整页
+    const results = await Promise.allSettled([
+      loadAssets(),
+      loadSummary(),
+      loadTrend(),
+      loadWallet(),
+      loadCharacterCards(),
+      loadContracts(),
+    ]);
+    const failed = results.find((r) => r.status === "rejected");
+    if (failed) throw failed.reason;
+    syncUrl();
+  } catch (err) {
+    const msg = String(err.message || err);
+    pushLog("error", msg);
+    // 别让失败静默：表格不动的时候用户得知道为什么
+    $("pageInfo").textContent = `加载失败：${msg}`;
+  } finally {
+    state.loading = false;
+  }
+}
+
+/** 当前筛选条件快照（保存方案用，不含分页） */
+function currentQuery() {
+  return {
+    q: state.q,
+    category: state.category,
+    tech: state.tech,
+    locationId: state.locationId,
+    mode: state.mode,
+    sort: state.sort,
+    order: state.order,
+    collapse: state.collapse,
+    summaryDim: state.summaryDim,
+  };
+}
+
+/** 用方案覆盖当前状态 */
+function applyQuery(q) {
+  if (!q) return;
+  state.q = q.q || "";
+  state.category = q.category || "";
+  state.tech = Array.isArray(q.tech) ? q.tech : [];
+  state.locationId = q.locationId || "";
+  state.mode = q.mode || state.mode;
+  state.sort = q.sort || "value";
+  state.order = q.order || "desc";
+  state.collapse = q.collapse !== false;
+  if (q.summaryDim) state.summaryDim = q.summaryDim;
+
+  const search = $("search");
+  if (search) search.value = state.q;
+  const loc = $("locationFilter");
+  if (loc) loc.value = state.locationId;
+  const tech = $("techFilter");
+  if (tech) tech.value = state.tech.length === 1 ? state.tech[0] : "";
+  const priceMode = $("priceMode");
+  if (priceMode) priceMode.value = state.mode;
+  const collapse = $("collapseToggle");
+  if (collapse) collapse.checked = state.collapse;
+  for (const tab of document.querySelectorAll("#summaryDims .tab")) {
+    tab.classList.toggle("active", tab.dataset.dim === state.summaryDim);
+  }
+  $("btnHighValue").classList.toggle("active", state.tech.length > 1);
+  state.page = 1;
+}
+
+async function loadViews() {
+  const select = $("viewSelect");
+  if (!select) return;
+  let items = [];
+  try {
+    const body = await api("/api/views");
+    items = body.data || [];
+  } catch (_) {
+    items = [];
+  }
+  state.views = items;
+  const current = select.value;
+  select.innerHTML = `<option value="">筛选方案…</option>`;
+  for (const v of items) {
+    const opt = document.createElement("option");
+    opt.value = String(v.id);
+    opt.textContent = v.name;
+    select.appendChild(opt);
+  }
+  if (current) select.value = current;
+}
+
+async function saveCurrentView() {
+  const name = (window.prompt("方案名（同名会覆盖）", state.q || "我的筛选") || "").trim();
+  if (!name) return;
+  try {
+    const body = await api("/api/views", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, query: currentQuery() }),
+    });
+    pushLog("ok", `已保存方案「${name}」${body.data.created ? "" : "（覆盖）"}`);
+    await loadViews();
+    const select = $("viewSelect");
+    if (select) select.value = String(body.data.id);
+  } catch (err) {
+    pushLog("error", `保存方案失败：${err.message || err}`);
+  }
+}
+
+async function applyView(viewId) {
+  const view = (state.views || []).find((v) => String(v.id) === String(viewId));
+  if (!view) return;
+  applyQuery(view.query);
+  pushLog("ok", `已切换到方案「${view.name}」`);
+  refresh();
+}
+
+async function deleteCurrentView() {
+  const viewId = $("viewSelect").value;
+  if (!viewId) return;
+  const view = (state.views || []).find((v) => String(v.id) === String(viewId));
+  if (!view) return;
+  if (!window.confirm(`删除方案「${view.name}」？`)) return;
+  try {
+    await api(`/api/views/${viewId}`, { method: "DELETE" });
+    pushLog("ok", `已删除方案「${view.name}」`);
+    await loadViews();
+  } catch (err) {
+    pushLog("error", `删除失败：${err.message || err}`);
+  }
+}
+
+/** 钱包余额：没授权时整张卡隐藏，不显示 0 误导人。 */
+async function loadWallet() {
+  const card = $("cardWallet");
+  if (!card) return;
+  const params = new URLSearchParams();
+  if (state.characterId) params.set("character_id", state.characterId);
+  let body;
+  try {
+    body = await api("/api/wallet?" + params.toString());
+  } catch (_) {
+    card.hidden = true;
+    return;
+  }
+  const data = body.data || {};
+  if (!data.authorized) {
+    card.hidden = true; // 没有 esi-wallet 授权
+    return;
+  }
+  card.hidden = false;
+  $("statWallet").textContent = fmtNum(data.total);
+  $("statWallet").title = (data.characters || [])
+    .map((c) => `${c.name}: ${c.balance === null ? "未授权" : fmtNum(c.balance)}`)
+    .join("\n");
+}
+
+/** 钱包详情面板：余额 + 收支统计 + 流水明细。 */
+async function loadWalletDetail() {
+  const days = state.walletDays || 30;
+  const params = new URLSearchParams({ days: String(days), page: "1", page_size: "80" });
+  if (state.characterId) params.set("character_id", state.characterId);
+  if (state.excludeTransfers) params.set("exclude_transfers", "true");
+  let body;
+  try {
+    body = await api("/api/wallet/journal?" + params.toString());
+  } catch (err) {
+    pushLog("error", `流水加载失败：${err.message || err}`);
+    return;
+  }
+  const stats = body.stats || {};
+  const rows = body.data || [];
+
+  const excluded = (stats.excluded_types || []).length;
+  $("walletSummary").innerHTML = `
+    <div class="ws-item"><span>收入</span><strong class="up">+${fmtNum(stats.income || 0)}</strong></div>
+    <div class="ws-item"><span>支出</span><strong class="down">${fmtNum(stats.expense || 0)}</strong></div>
+    <div class="ws-item"><span>净额</span><strong class="${(stats.net || 0) >= 0 ? "up" : "down"}">${(stats.net || 0) >= 0 ? "+" : ""}${fmtNum(stats.net || 0)}</strong></div>
+    <div class="ws-item"><span>笔数</span><strong>${fmtInt(stats.count || 0)}</strong></div>
+    ${excluded ? `<div class="ws-item"><span>已排除</span><strong class="muted">${excluded} 类内部转账</strong></div>` : ""}
+  `;
+
+  const types = stats.by_type || [];
+  $("walletTypes").innerHTML = types.length
+    ? `<h4>按类型</h4>` +
+      types
+        .map(
+          (t) => `<div class="wt-row">
+            <span title="${escapeHtml(t.ref_type)}">${escapeHtml(t.label)}</span>
+            <strong class="${t.amount >= 0 ? "up" : "down"}">${t.amount >= 0 ? "+" : ""}${fmtNum(t.amount)}</strong>
+          </div>`
+        )
+        .join("")
+    : `<h4>按类型</h4><div class="hint small">暂无数据</div>`;
+
+  const tbody = $("journalBody");
+  tbody.innerHTML = "";
+  $("journalEmpty").hidden = rows.length > 0;
+  for (const r of rows) {
+    const tr = document.createElement("tr");
+    const when = r.date ? String(r.date).replace("T", " ").slice(0, 16) : "";
+    const up = (r.amount || 0) >= 0;
+    tr.innerHTML = `
+      <td class="mono">${escapeHtml(when)}</td>
+      <td title="${escapeHtml(r.ref_type || "")}">${escapeHtml(r.label || "")}</td>
+      <td class="num ${up ? "up" : "down"}">${up ? "+" : ""}${fmtNum(r.amount)}</td>
+      <td class="num mono">${fmtNum(r.balance)}</td>
+      <td class="party">${escapeHtml(r.counterparty || "")}</td>
+      <td class="desc" title="${escapeHtml(r.description || "")}">${escapeHtml(truncate(r.description || "", 34))}</td>`;
+    tbody.appendChild(tr);
+  }
+}
+
+function toggleWalletPanel(show) {
+  const panel = $("walletPanel");
+  if (!panel) return;
+  panel.hidden = show === undefined ? !panel.hidden : !show;
+  if (!panel.hidden) {
+    loadWalletDetail().catch((err) => pushLog("error", String(err.message || err)));
+  }
+}
+
+/** 多角色卡：每个角色一张，点一下切过去。 */
+async function loadCharacterCards() {
+  const box = $("charCards");
+  if (!box) return;
+  let body;
+  try {
+    body = await api("/api/characters/health?mode=" + encodeURIComponent(state.mode));
+  } catch (_) {
+    box.hidden = true;
+    return;
+  }
+  const rows = body.data || [];
+  const summary = body.summary || {};
+  state.charRows = rows; // 删除弹窗要拿净值/条目数做上下文
+  if (!rows.length) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+
+  const HEALTH = {
+    ok: { dot: "●", cls: "ok", label: "正常" },
+    degraded: { dot: "◐", cls: "warn", label: "有任务失败" },
+    broken: { dot: "○", cls: "bad", label: "需要重新授权" },
+  };
+
+  // 「全部」总览卡只在多角色时才有意义，单角色时它和角色卡完全重复
+  const allActive = !state.characterId;
+  const cards = [];
+  if (rows.length > 1) {
+    cards.push(
+      `<article class="char-card ${allActive ? "active" : ""}" data-cid="">
+         <header>
+           <span class="cc-name">全部角色</span>
+           <span class="cc-dot ok">●</span>
+         </header>
+         <div class="cc-net">${fmtNum(summary.net_worth || 0)}</div>
+         <div class="cc-split">
+           <span>资产 ${fmtNum(summary.asset_value || 0)}</span>
+           <span>现金 ${fmtNum(summary.wallet || 0)}</span>
+         </div>
+         <footer>
+           <span>${fmtInt(summary.total || 0)} 个角色 · ${fmtInt(summary.asset_count || 0)} 行</span>
+         </footer>
+       </article>`
+    );
+  }
+
+  for (const r of rows) {
+    const h = HEALTH[r.health] || HEALTH.ok;
+    const active = String(state.characterId) === String(r.character_id);
+    const failed = (r.failed_tasks || []).length
+      ? `<span class="cc-warn" title="${escapeHtml((r.failed_tasks || []).map((t) => `${t.task}: ${t.error}`).join("\n"))}">${r.failed_tasks.length} 个任务失败</span>`
+      : "";
+    cards.push(
+      `<article class="char-card ${active ? "active" : ""}" data-cid="${r.character_id}">
+         <button class="cc-del" data-del="${r.character_id}" data-name="${escapeHtml(r.name)}"
+                 title="删除这个角色（连同 token 与全部数据）">×</button>
+         <header>
+           <span class="cc-name" title="${escapeHtml(r.name)}">${escapeHtml(r.name)}</span>
+           <span class="cc-dot ${h.cls}" title="${h.label}">${h.dot}</span>
+         </header>
+         <div class="cc-net">${fmtNum(r.net_worth)}</div>
+         <div class="cc-split">
+           <span>资产 ${fmtNum(r.asset_value)}</span>
+           <span>${r.has_wallet ? `现金 ${fmtNum(r.wallet)}` : "现金 未授权"}</span>
+         </div>
+         <footer>
+           <span>${fmtInt(r.asset_count)} 行</span>
+           ${failed}
+         </footer>
+       </article>`
+    );
+  }
+
+  box.innerHTML = cards.join("");
+  for (const card of box.querySelectorAll(".char-card")) {
+    card.addEventListener("click", () => {
+      const cid = card.dataset.cid || "";
+      if (String(state.characterId) === String(cid)) return;
+      state.characterId = cid;
+      state.page = 1;
+      // 换角色要重算 facets / 汇总 / 趋势 / 钱包，不然残留上一个角色的数据
+      loadFacets()
+        .then(() => {
+          renderOwnerSelect();
+          return refresh();
+        })
+        .catch((err) => pushLog("error", String(err.message || err)));
+    });
+  }
+
+  // 删除按钮：点击不能冒泡到卡片（否则会先切过去再弹窗）
+  for (const btn of box.querySelectorAll(".cc-del")) {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.del;
+      const name = btn.dataset.name || "";
+      deleteCharacter(id, name).catch((err) => pushLog("error", String(err.message || err)));
+    });
+  }
+}
+
+/**
+ * 网页内弹窗（替代 window.prompt / confirm）。
+ *
+ * 返回 Promise<boolean>：确认 true，取消/关闭 false。
+ * `validate(input)` 返回错误文本时禁用确认按钮，边输边校验。
+ * `danger` 把确认按钮画成红色；危险操作点遮罩不关闭（必须显式选一个）。
+ */
+function showModal({
+  title = "",
+  html = "",
+  input = null, // {placeholder, label}
+  confirmText = "确认",
+  cancelText = "取消",
+  danger = false,
+  validate = null,
+  collect = null, // 确认时调用，返回值作为 Promise 的结果
+} = {}) {
+  return new Promise((resolve) => {
+    const host = $("modalHost");
+    const prevFocus = document.activeElement;
+
+    host.innerHTML = `
+      <div class="modal-mask"></div>
+      <div class="modal" role="dialog" aria-modal="true">
+        <h3 class="modal-title">${escapeHtml(title)}</h3>
+        <div class="modal-body">${html}</div>
+        ${
+          input
+            ? `<label class="modal-field">
+                 <span>${escapeHtml(input.label || "")}</span>
+                 <input id="modalInput" type="text" autocomplete="off" spellcheck="false"
+                        placeholder="${escapeHtml(input.placeholder || "")}" />
+                 <em class="modal-error" id="modalError"></em>
+               </label>`
+            : ""
+        }
+        <div class="modal-actions">
+          ${cancelText ? `<button id="modalCancel" class="btn ghost">${escapeHtml(cancelText)}</button>` : ""}
+          <button id="modalOk" class="btn ${danger ? "danger" : "primary"}">${escapeHtml(confirmText)}</button>
+        </div>
+      </div>`;
+    host.hidden = false;
+
+    const okBtn = $("modalOk");
+    const cancelBtn = $("modalCancel");
+    const field = $("modalInput");
+    const error = $("modalError");
+
+    const check = () => {
+      if (!validate) return true;
+      const msg = validate(field ? field.value : "");
+      if (error) error.textContent = msg || "";
+      okBtn.disabled = Boolean(msg);
+      return !msg;
+    };
+
+    const close = (value) => {
+      host.hidden = true;
+      host.innerHTML = "";
+      document.removeEventListener("keydown", onKey);
+      if (prevFocus && typeof prevFocus.focus === "function") prevFocus.focus();
+      resolve(value);
+    };
+
+    const confirm = () => {
+      // 输入框还有错就点不动；这里再兜一次，防 Enter 绕过
+      if (validate && !check()) return;
+      // collect 让调用方从弹窗里取多选/复选结果，而不是只拿 true/false
+      close(collect ? collect(host) : true);
+    };
+
+    const onKey = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        close(false);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        confirm();
+      }
+    };
+
+    okBtn.addEventListener("click", confirm);
+    if (cancelBtn) cancelBtn.addEventListener("click", () => close(false));
+    // 危险操作不给「点外面就关」的逃生口，避免误以为已经删了
+    host.querySelector(".modal-mask").addEventListener("click", () => {
+      if (!danger) close(false);
+    });
+    if (field) {
+      field.addEventListener("input", check);
+      field.focus();
+    } else {
+      okBtn.focus();
+    }
+    check();
+    document.addEventListener("keydown", onKey);
+  });
+}
+
+/** 删除角色：网页内弹窗 + 输入角色名确认。 */
+async function deleteCharacter(characterId, name) {
+  const row = (state.charRows || []).find((x) => String(x.character_id) === String(characterId));
+  const facts = row
+    ? `<ul class="modal-facts">
+         <li><span>净值</span><b>${fmtNum(row.net_worth)} ISK</b></li>
+         <li><span>资产</span><b>${fmtInt(row.asset_count)} 行 / ${fmtNum(row.asset_value)} ISK</b></li>
+         <li><span>现金</span><b>${row.has_wallet ? fmtNum(row.wallet) + " ISK" : "未授权"}</b></li>
+       </ul>`
+    : "";
+
+  const ok = await showModal({
+    title: `删除角色「${name}」`,
+    html: `
+      ${facts}
+      <p class="modal-warn">
+        将永久删除：资产、钱包、流水、挂单、快照、任务状态、作业记录，
+        以及本地保存的 <b>access / refresh token</b>。
+      </p>
+      <p class="modal-note">这个操作不可撤销，本地的 EVE 授权凭证会一并销毁。</p>
+    `,
+    input: { label: `输入角色名确认`, placeholder: name },
+    confirmText: "永久删除",
+    danger: true,
+    validate: (value) =>
+      value.trim() === name ? "" : `角色名不匹配（当前输入「${value.trim() || "空"}」）`,
+  });
+  if (!ok) return;
+
+  try {
+    const body = await api(`/api/characters/${characterId}`, { method: "DELETE" });
+    const detail = Object.entries(body.removed || {})
+      .map(([k, v]) => `${k} ${v}`)
+      .join("、");
+    pushLog("ok", `已删除角色「${name}」${detail ? `（清理 ${detail}）` : ""}`);
+    if (String(state.characterId) === String(characterId)) state.characterId = "";
+    state.me = await api("/api/me");
+    await loadHealth();
+    await loadFacets();
+    renderOwnerSelect();
+    await refresh();
+  } catch (err) {
+    pushLog("error", `删除失败：${err.message || err}`);
+  }
+}
+
+/** 合同面板：进行中优先，押金和即将到期单独拎出来。 */
+async function loadContracts() {
+  const panel = $("contractPanel");
+  if (!panel) return;
+  const filter = state.contractFilter || "active";
+  const params = new URLSearchParams({ page_size: "100" });
+  if (state.characterId) params.set("character_id", state.characterId);
+  if (filter === "active") params.set("active_only", "true");
+
+  let body;
+  try {
+    body = await api("/api/contracts?" + params.toString());
+  } catch (_) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  const rows = body.data || [];
+  const sum = body.summary || {};
+
+  // 一条合同都没有 = 还没授权，直接给提示，不显示空表格
+  if (!sum.count) {
+    $("contractSummary").innerHTML = `
+      <div class="contract-empty-hint">
+        还没有合同数据。若这个角色有合同，需要用「＋ 添加角色」重新授权一次，
+        让 <code>esi-contracts.read_character_contracts.v1</code> 生效。
+      </div>`;
+    $("contractBody").innerHTML = "";
+    $("contractEmpty").hidden = true;
+    return;
+  }
+
+  const expiring = (sum.expiring || []).length;
+  // 盈亏汇总（只统计有物值的）
+  const valued = rows.filter((r) => r.net_gain !== null && r.net_gain !== undefined);
+  const win = valued.filter((r) => r.net_gain > 0).reduce((a, r) => a + r.net_gain, 0);
+  const lose = valued.filter((r) => r.net_gain < 0).reduce((a, r) => a + r.net_gain, 0);
+  const pnlTotal = win + lose;
+
+  $("contractSummary").innerHTML = `
+    <div class="ws-item"><span>进行中</span><strong>${fmtInt(sum.active || 0)} 单</strong></div>
+    <div class="ws-item"><span>押金占用</span><strong class="warn">${fmtNum(sum.collateral || 0)}</strong></div>
+    <div class="ws-item"><span>总计</span><strong>${fmtInt(sum.count || 0)} 单</strong></div>
+    ${valued.length ? `<div class="ws-item"><span>已估值 ${valued.length} 单盈亏</span>
+        <strong class="${pnlTotal >= 0 ? "cc-win" : "cc-lose"}">${pnlTotal >= 0 ? "+" : ""}${fmtNum(pnlTotal)}</strong></div>` : ""}
+    ${expiring ? `<div class="ws-item"><span>48 小时内到期</span><strong class="down">${expiring} 单</strong></div>` : ""}
+    <div class="ws-item contract-types">
+      ${(sum.by_type || [])
+        .slice(0, 4)
+        .map((t) => `<span class="ct-chip">${escapeHtml(t.label)} ${t.count}</span>`)
+        .join("")}
+    </div>
+  `;
+
+  const tbody = $("contractBody");
+  tbody.innerHTML = "";
+  $("contractEmpty").hidden = rows.length > 0;
+  for (const r of rows) {
+    const tr = document.createElement("tr");
+    if (r.active) tr.classList.add("contract-active");
+
+    // 盈亏：拿不到物值（没抓明细 / 全是「要求对方提供」）就显示 —，不猜
+    let pnl = `<span class="muted">—</span>`;
+    let valueCell = `<span class="muted">未估值</span>`;
+    if (r.items_value) {
+      valueCell = fmtNum(r.items_value);
+      if (r.net_gain !== null && r.net_gain !== undefined) {
+        const win = r.net_gain >= 0;
+        pnl = `<span class="${win ? "cc-win" : "cc-lose"}">${win ? "+" : ""}${fmtNum(r.net_gain)}</span>`;
+      }
+    }
+    const when = r.date_expired
+      ? String(r.date_expired).replace("T", " ").slice(5, 16)
+      : String(r.date_issued || "").replace("T", " ").slice(5, 16);
+    const roleTag = r.role === "issuer" ? "发布" : r.role === "acceptor" ? "承接" : "";
+
+    tr.innerHTML = `
+      <td class="mono">${r.contract_id}</td>
+      <td>${escapeHtml(r.type_label)}${roleTag ? `<small class="ct-role">${roleTag}</small>` : ""}</td>
+      <td class="${r.active ? "ct-status-active" : ""}">${escapeHtml(r.status_label)}</td>
+      <td class="num">${fmtNum(r.price)}</td>
+      <td class="num">${valueCell}</td>
+      <td class="num">${pnl}</td>
+      <td class="party">${escapeHtml(r.issuer || r.acceptor || "")}</td>
+      <td class="mono">${when}</td>
+      <td><button class="btn ghost tiny" data-items="${r.contract_id}">查看</button></td>`;
+    tbody.appendChild(tr);
+  }
+
+  for (const btn of tbody.querySelectorAll("[data-items]")) {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.items;
+      showContractItems(id).catch((err) => pushLog("error", String(err.message || err)));
+    });
+  }
+}
+
+/** 合同物品：第一次点会去 ESI 拉，之后走缓存。 */
+async function showContractItems(contractId) {
+  const params = new URLSearchParams();
+  if (state.characterId) params.set("character_id", state.characterId);
+  pushLog("info", `拉取合同 ${contractId} 的物品…`);
+  const body = await api(`/api/contracts/${contractId}/items?` + params.toString());
+  const rows = body.data || [];
+  const meta = body.meta || {};
+
+  const list = rows.length
+    ? `<table class="journal-table">
+         <thead><tr><th>物品</th><th class="num">数量</th><th class="num">体积</th><th>方向</th></tr></thead>
+         <tbody>${rows
+           .slice(0, 60)
+           .map(
+             (i) => `<tr>
+               <td>${escapeHtml(i.name)}</td>
+               <td class="num">${fmtInt(i.quantity)}</td>
+               <td class="num">${fmtNum(i.volume)}</td>
+               <td>${i.is_included ? "交付" : "要求"}</td>
+             </tr>`
+           )
+           .join("")}</tbody>
+       </table>
+       ${rows.length > 60 ? `<p class="modal-note">只显示前 60 件（共 ${rows.length} 件）</p>` : ""}`
+    : `<p class="modal-note">这份合同没有物品明细（运输合同通常为空）。</p>`;
+
+  await showModal({
+    title: `合同 #${contractId} · ${meta.type_label || ""} ${meta.status_label || ""}`,
+    html: `
+      <ul class="modal-facts">
+        <li><span>价格</span><b>${fmtNum(meta.price || 0)} ISK</b></li>
+        <li><span>押金</span><b>${fmtNum(meta.collateral || 0)} ISK</b></li>
+        <li><span>物品</span><b>${fmtInt(meta.count || 0)} 件</b></li>
+      </ul>
+      ${list}`,
+    confirmText: "关闭",
+    cancelText: "",
+  });
+}
+
+// ---------- 趋势 ----------
+async function loadTrend() {
+  const params = new URLSearchParams({ days: String(state.trendDays), mode: state.mode });
+  if (state.characterId) params.set("character_id", state.characterId);
+  let body;
+  try {
+    body = await api("/api/snapshots?" + params.toString());
+  } catch (_) {
+    $("trendPanel").hidden = true;
+    return;
+  }
+  const data = body.data || {};
+  state.trend = data;
+  renderTrendChange(data.change);
+  renderTrendChart(data.points || []);
+}
+
+function renderTrendChange(change) {
+  if (!change || change.delta === null || change.delta === undefined) {
+    $("statChange").textContent = "—";
+    $("statChangeSub").textContent = "还没有历史对比";
+    return;
+  }
+  const up = change.delta >= 0;
+  $("statChange").textContent = `${up ? "+" : ""}${fmtNum(change.delta)}`;
+  $("statChange").className = up ? "up" : "down";
+  const pct = change.percent === null || change.percent === undefined
+    ? ""
+    : ` (${up ? "+" : ""}${change.percent.toFixed(2)}%)`;
+  let sub = `${change.since} 起${change.basis === "asset" ? "资产" : "净值"}${pct}`;
+  // 口径退化时说明原因：那天还没有钱包数据，净值其实只是资产
+  if (change.basis === "asset" && change.asset_delta !== null) {
+    sub += " · 缺现金数据";
+  } else if (change.asset_delta !== null && change.asset_delta !== undefined) {
+    const assetUp = change.asset_delta >= 0;
+    if (assetUp !== up) {
+      sub += ` · 资产 ${assetUp ? "+" : ""}${fmtNum(change.asset_delta)}`;
+    }
+  }
+  $("statChangeSub").textContent = sub;
+  $("cardChange").classList.toggle("up", up);
+  $("cardChange").classList.toggle("down", !up);
+}
+
+/** 用 SVG 手绘折线：净值主图 + 资产/现金辅助线。零依赖，hover 提示挂 <title>。 */
+function renderTrendChart(points) {
+  const box = $("trendChart");
+  if (!points || points.length < 2) {
+    $("trendPanel").hidden = false;
+    box.innerHTML = `<div class="trend-empty">${
+      points && points.length === 1
+        ? "只有今天一个点，明天开始就能看到曲线了 · 也可以点「记一笔」多存几天"
+        : "还没有快照数据。点「记一笔」开始记账。"
+    }</div>`;
+    return;
+  }
+  $("trendPanel").hidden = false;
+
+  const W = 900;
+  const H = 240;
+  const PAD = { l: 74, r: 14, t: 14, b: 26 };
+  const hasWallet = points.some((p) => p.has_wallet);
+
+  // 三条序列都参与 min/max，否则净值线会跑出画布
+  const series = points.map((p) => (hasWallet ? p.net_worth : p.value));
+  const assets = points.map((p) => p.value);
+  const wallets = points.map((p) => p.wallet || 0);
+  let min = Math.min(...series, ...assets);
+  let max = Math.max(...series, ...assets);
+  if (max === min) {
+    max = min + 1;
+    min = Math.max(0, min - 1);
+  }
+  const span = max - min;
+  const innerW = W - PAD.l - PAD.r;
+  const innerH = H - PAD.t - PAD.b;
+  const x = (i) => PAD.l + (i / (points.length - 1)) * innerW;
+  const y = (v) => PAD.t + innerH - ((v - min) / span) * innerH;
+
+  const path = (vals) =>
+    vals.map((v, i) => `${i === 0 ? "M" : "L"}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+
+  const netLine = path(series);
+  const assetLine = path(assets);
+  const area = `${netLine} L${x(points.length - 1).toFixed(1)},${(PAD.t + innerH).toFixed(1)} L${PAD.l},${(PAD.t + innerH).toFixed(1)} Z`;
+
+  const grid = [0, 0.25, 0.5, 0.75, 1]
+    .map((ratio) => {
+      const gy = PAD.t + innerH * ratio;
+      const gv = max - span * ratio;
+      return `<line x1="${PAD.l}" y1="${gy.toFixed(1)}" x2="${W - PAD.r}" y2="${gy.toFixed(1)}" class="grid"/>
+              <text x="${PAD.l - 8}" y="${(gy + 3).toFixed(1)}" class="axis" text-anchor="end">${fmtNum(gv)}</text>`;
+    })
+    .join("");
+
+  const dots = points
+    .map((p, i) => {
+      const tip = hasWallet
+        ? `${p.day} · 净值 ${fmtNum(p.net_worth)} · 现金 ${fmtNum(p.wallet || 0)} · 资产 ${fmtNum(p.value)}`
+        : `${p.day} · ${fmtNum(p.value)} ISK · ${fmtInt(p.items)} 行`;
+      return `<circle cx="${x(i).toFixed(1)}" cy="${y(series[i]).toFixed(1)}" r="3" class="dot">
+                <title>${tip}</title>
+              </circle>`;
+    })
+    .join("");
+
+  const first = points[0];
+  const last = points[points.length - 1];
+  const labels = `<text x="${PAD.l}" y="${H - 6}" class="axis">${first.day}</text>
+                  <text x="${W - PAD.r}" y="${H - 6}" class="axis" text-anchor="end">${last.day}</text>`;
+
+  const legend = hasWallet
+    ? `<div class="trend-legend">
+         <span><i class="sw net"></i>净值</span>
+         <span><i class="sw asset"></i>资产</span>
+         <span><i class="sw cash"></i>现金</span>
+       </div>`
+    : "";
+
+  box.innerHTML = `${legend}<svg viewBox="0 0 ${W} ${H}" class="trend-svg" preserveAspectRatio="none">
+    ${grid}
+    <path d="${area}" class="area"/>
+    ${hasWallet ? `<path d="${assetLine}" class="line asset"/>` : ""}
+    <path d="${netLine}" class="line"/>
+    ${hasWallet ? `<path d="${path(wallets)}" class="line cash"/>` : ""}
+    ${dots}
+    ${labels}
+  </svg>`;
+}
+
+function syncUrl() {
+  const params = queryParams({ page: state.page, page_size: state.pageSize });
+  history.replaceState(null, "", "/?" + params.toString());
+}
+
+function readUrl() {
+  const params = new URLSearchParams(location.search);
+  state.characterId = params.get("character_id") || "";
+  state.q = params.get("q") || "";
+  state.category = params.get("category") || "";
+  state.tech = params.getAll("tech");
+  state.locationId = params.get("location_id") || "";
+  state.mode = params.get("mode") || "sell_avg";
+  state.sort = params.get("sort") || "value";
+  state.order = params.get("order") || "desc";
+  state.page = Math.max(1, Number(params.get("page") || 1) || 1);
+  state.pageSize = Math.min(500, Math.max(1, Number(params.get("page_size") || 50) || 50));
+}
+
+// ---------- 更新作业 ----------
+let logSource = null;
+
+function pushLog(level, message) {
+  $("logPanel").hidden = false;
+  const body = $("logBody");
+  const line = document.createElement("div");
+  line.className = level;
+  line.textContent = `[${level}] ${message}`;
+  body.appendChild(line);
+  body.scrollTop = body.scrollHeight;
+}
+
+async function triggerUpdate() {
+  try {
+    $("btnUpdate").disabled = true;
+    $("logBody").textContent = "";
+    $("logPanel").hidden = false;
+    // 不传 tasks：让后端用 DEFAULT_CHAIN（含 wallet/journal/contracts/snapshot），
+    // 前端写死任务列表的话，后端加了新任务这里不会跟着跑。
+    const body = await api("/api/update", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        character_id: state.characterId ? Number(state.characterId) : null,
+        force: $("forceUpdate").checked,
+      }),
+    });
+    watchJob(body.id);
+  } catch (err) {
+    pushLog("error", String(err.message || err));
+    $("btnUpdate").disabled = false;
+  }
+}
+
+/** 作业结束后把界面上所有依赖数据的部分重新拉一遍。 */
+async function reloadAfterJob() {
+  try {
+    // 角色列表可能变了（新授权 / 被删），先重拉
+    state.me = await api("/api/me");
+    await loadHealth();
+    await loadViews();
+    await loadFacets();
+    renderOwnerSelect();
+    await refresh(); // 里面包含 assets / summary / trend / wallet / charCards / contracts
+    pushLog("ok", "界面已刷新");
+  } catch (err) {
+    pushLog("error", `刷新界面失败：${err.message || err}`);
+  }
+}
+
+function watchJob(jobId) {
+  if (logSource) logSource.close();
+  logSource = new EventSource(`/api/update/${jobId}/events`);
+  logSource.onmessage = (event) => {
+    let payload;
+    try { payload = JSON.parse(event.data); } catch (_) { return; }
+    if (payload.status) {
+      if (payload.status === "done" || payload.status === "error") {
+        pushLog(payload.status === "done" ? "ok" : "error", `作业${payload.status === "done" ? "完成" : "失败"}`);
+        logSource.close();
+        logSource = null;
+        $("btnUpdate").disabled = false;
+        $("forceUpdate").checked = false;
+        // 全部重载，不只是 facets——新角色进来后角色卡/合同/钱包都要更新
+        reloadAfterJob();
+      }
+      return;
+    }
+    pushLog(payload.level || "info", (payload.message || "") + (payload.rows ? ` （${payload.rows} 行）` : ""));
+  };
+  logSource.onerror = () => {
+    if (logSource) logSource.close();
+    logSource = null;
+    $("btnUpdate").disabled = false;
+  };
+}
+
+// ---------- 事件绑定 ----------
+function escapeHtml(text) {
+  return String(text ?? "").replace(/[&<>"']/g, (c) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+  ));
+}
+function truncate(text, n) {
+  const s = String(text ?? "");
+  return s.length > n ? s.slice(0, n - 1) + "…" : s;
+}
+
+let searchTimer = null;
+function bind() {
+  // 容错绑定：某个元素缺失只告警，不让整段初始化中断
+  // （以前一个 null 会让后面所有按钮都失去响应，很难查）
+  const on = (id, event, handler) => {
+    const el = $(id);
+    if (!el) {
+      console.warn("[bind] 页面上找不到元素:", id);
+      return;
+    }
+    el.addEventListener(event, handler);
+  };
+
+  on("btnLogout", "click", doLogout);
+  on("btnUpdate", "click", triggerUpdate);
+  on("btnCloseLog", "click", () => {
+    $("logPanel").hidden = true;
+  });
+
+  on("ownerSelect", "change", (e) => {
+    state.characterId = e.target.value;
+    state.page = 1; // 换角色必须回第一页，否则可能落在不存在的页码上
+    loadFacets().then(refresh);
+  });
+  on("search", "input", (e) => {
+    state.q = e.target.value.trim();
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { state.page = 1; refresh(); }, 300);
+  });
+  on("locationFilter", "change", (e) => {
+    state.locationId = e.target.value;
+    state.page = 1;
+    refresh();
+  });
+  on("techFilter", "change", (e) => {
+    state.tech = e.target.value ? [e.target.value] : [];
+    state.page = 1;
+    refresh();
+  });
+  // 一键找高价值装备：势力 / 死亡空间 / 官员，按价值降序
+  on("btnHighValue", "click", () => {
+    const active = state.tech.length > 1;
+    state.tech = active ? [] : ["Faction", "Deadspace", "Officer"];
+    state.page = 1;
+    state.sort = "value";
+    state.order = "desc";
+    const sel = $("techFilter");
+    if (sel) sel.value = "";
+    $("btnHighValue").classList.toggle("active", !active);
+    refresh();
+  });
+  on("priceMode", "change", (e) => {
+    state.mode = e.target.value;
+    state.page = 1;
+    refresh();
+  });
+  on("pageSize", "change", (e) => {
+    state.pageSize = Number(e.target.value);
+    state.page = 1;
+    refresh();
+  });
+  const collapseBox = $("collapseToggle");
+  if (collapseBox) {
+    collapseBox.checked = state.collapse;
+    collapseBox.addEventListener("change", (e) => {
+      state.collapse = e.target.checked;
+      state.page = 1;
+      refresh();
+    });
+  }
+  on("btnPrev", "click", () => {
+    if (state.page > 1) { state.page -= 1; refresh(); }
+  });
+  on("btnNext", "click", () => {
+    const pages = Math.max(1, Math.ceil(state.total / state.pageSize));
+    if (state.page < pages) { state.page += 1; refresh(); }
+  });
+  for (const tab of document.querySelectorAll("#summaryDims .tab")) {
+    tab.addEventListener("click", () => {
+      document.querySelectorAll("#summaryDims .tab").forEach((t) => t.classList.remove("active"));
+      tab.classList.add("active");
+      state.summaryDim = tab.dataset.dim;
+      loadSummary();
+    });
+  }
+
+  // 保存的筛选方案
+  on("viewSelect", "change", (e) => {
+    const id = e.target.value;
+    const del = $("btnDeleteView");
+    if (del) del.hidden = !id;
+    if (id) applyView(id);
+  });
+  on("btnSaveView", "click", () => {
+    saveCurrentView().catch((err) => pushLog("error", String(err.message || err)));
+  });
+  on("btnDeleteView", "click", () => {
+    deleteCurrentView().catch((err) => pushLog("error", String(err.message || err)));
+  });
+
+  // 钱包详情
+  on("cardWallet", "click", () => toggleWalletPanel());
+  on("btnWalletClose", "click", () => toggleWalletPanel(false));
+  const excludeBox = $("excludeTransfers");
+  if (excludeBox) {
+    excludeBox.checked = state.excludeTransfers;
+    excludeBox.addEventListener("change", (e) => {
+      state.excludeTransfers = e.target.checked;
+      loadWalletDetail().catch((err) => pushLog("error", String(err.message || err)));
+    });
+  }
+  for (const tab of document.querySelectorAll("#walletRange .tab")) {
+    tab.addEventListener("click", () => {
+      document.querySelectorAll("#walletRange .tab").forEach((t) => t.classList.remove("active"));
+      tab.classList.add("active");
+      state.walletDays = Number(tab.dataset.days) || 30;
+      loadWalletDetail().catch((err) => pushLog("error", String(err.message || err)));
+    });
+  }
+
+  on("btnColumns", "click", () =>
+    editColumns().catch((err) => pushLog("error", String(err.message || err)))
+  );
+
+  // 合同：筛选切换 + 手动刷新
+  for (const tab of document.querySelectorAll("#contractFilter .tab")) {
+    tab.addEventListener("click", () => {
+      document.querySelectorAll("#contractFilter .tab").forEach((t) => t.classList.remove("active"));
+      tab.classList.add("active");
+      state.contractFilter = tab.dataset.filter || "active";
+      loadContracts().catch((err) => pushLog("error", String(err.message || err)));
+    });
+  }
+  on("btnContractValuate", "click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    const original = btn.textContent;
+    try {
+      let round = 0;
+      while (round < 12) {
+        round += 1;
+        btn.textContent = `补齐中…(${round})`;
+        const params = new URLSearchParams({ limit: "40" });
+        if (state.characterId) params.set("character_id", state.characterId);
+        const body = await api("/api/contracts/load-items?" + params.toString(), { method: "POST" });
+        const d = body.data || {};
+        pushLog("info", `第 ${round} 轮：加载 ${d.loaded} 件物品，剩余 ${d.pending} 份合同`);
+        if (!d.pending) break;
+      }
+      await loadContracts();
+      pushLog("ok", "合同估值已更新");
+    } catch (err) {
+      pushLog("error", `补齐失败：${err.message || err}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = original;
+    }
+  });
+
+  on("btnContractRefresh", "click", async () => {
+    const params = new URLSearchParams({ tasks: "contracts" });
+    if (state.characterId) params.set("character_id", state.characterId);
+    try {
+      pushLog("info", "重新抓取合同…");
+      await api("/api/update?" + params.toString(), { method: "POST" });
+      await loadContracts();
+    } catch (err) {
+      pushLog("error", `刷新失败：${err.message || err}`);
+    }
+  });
+
+  // 趋势：时间范围切换
+  for (const tab of document.querySelectorAll("#trendRange .tab")) {
+    tab.addEventListener("click", () => {
+      document.querySelectorAll("#trendRange .tab").forEach((t) => t.classList.remove("active"));
+      tab.classList.add("active");
+      state.trendDays = Number(tab.dataset.days) || 30;
+      loadTrend().catch((err) => pushLog("error", String(err.message || err)));
+    });
+  }
+
+  // 立刻记一笔快照
+  on("btnSnapshotNow", "click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "记录中…";
+    try {
+      const params = new URLSearchParams({ mode: state.mode });
+      if (state.characterId) params.set("character_id", state.characterId);
+      const body = await api("/api/snapshots?" + params.toString(), { method: "POST" });
+      const made = body.data || [];
+      pushLog(
+        "ok",
+        made.length
+          ? `已记下 ${made[0].day}：${fmtNum(made[0].total_value)} ISK（${made[0].created ? "新建" : "覆盖今天"}）`
+          : "没有可记账的资产"
+      );
+      await loadTrend();
+    } catch (err) {
+      pushLog("error", `记账失败：${err.message || err}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "记一笔";
+    }
+  });
+}
+
+// ---------- 入口 ----------
+readUrl();
+bind();
+$("search").value = state.q;
+$("priceMode").value = state.mode;
+$("pageSize").value = String(state.pageSize);
+boot();
