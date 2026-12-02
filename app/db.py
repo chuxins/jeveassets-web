@@ -13,6 +13,16 @@ from app.core.config import settings
 
 log = logging.getLogger(__name__)
 
+# alembic 每次加载都会刷 7 行「setup plugin ...」，纯噪音。
+# 放在模块级而不是 app/main.py：web / bootstrap / 迁移脚本三个入口都会 import
+# 这个模块，在这里设一次全都安静。
+# 注意不能用 setLevel——`fileConfig()` 内部会按 ini 重置级别，只有 `disabled`
+# 是 logger 自己的属性、不会被重置。
+for _noisy in ("alembic.runtime.plugins", "alembic.autogenerate"):
+    logging.getLogger(_noisy).disabled = True
+# 但「真的改了库」要让人看见
+logging.getLogger("alembic.runtime.migration").setLevel(logging.INFO)
+
 
 def utcnow() -> datetime:
     """统一的“当前时间”：naive UTC，便于 SQLite/PG 两边一致比较。"""
@@ -155,16 +165,8 @@ def _is_empty_database() -> bool:
 
 
 def _quiet_alembic() -> None:
-    """彻底静音 alembic 的插件加载日志。
-
-    `setLevel` 压不住：`fileConfig` 会在 env.py 里把整个 `alembic` logger
-    的级别按 ini 重置一遍，而插件日志又是在那之前/之后交错打出来的。
-    `disabled` 是 logger 对象自己的属性，`fileConfig` 不碰它，所以最可靠。
-
-    `alembic.runtime.migration` 保持启用——真正改了库要让人看见。
-    """
-    for name in ("alembic.runtime.plugins", "alembic.autogenerate"):
-        logging.getLogger(name).disabled = True
+    """兼容旧调用点：噪音日志现在在模块级已经压掉了，这里留个空壳。"""
+    return
 
 
 def _alembic_upgrade() -> None:

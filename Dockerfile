@@ -13,6 +13,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
+# alembic.ini + migrations 必须带上：启动时 init_db() 会跑 upgrade head，
+# 缺了这两个容器会直接崩在「Can't find script_location」。
+COPY alembic.ini ./
+COPY migrations ./migrations
 COPY app ./app
 COPY web ./web
 COPY tests ./tests

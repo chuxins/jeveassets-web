@@ -6,37 +6,17 @@ services:
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql+psycopg://jeve:jeve@postgres:5432/jeve
-      BASE_URL: http://localhost:8000
-    depends_on:
-      postgres:
-        condition: service_healthy
-    restart: unless-stopped
-
-  # P1：把抓取搬到独立 worker（RQ/Celery），api 只负责查询
-  # worker:
-  #   build: .
-  #   command: ["python", "-m", "app.worker"]
-  #   env_file: [.env]
-  #   depends_on: [postgres, redis]
-
-  postgres:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_USER: jeve
-      POSTGRES_PASSWORD: jeve
-      POSTGRES_DB: jeve
+      # 单用户工具用 SQLite 就够，数据放宿主机卷里，重建容器不丢
+      DATABASE_URL: sqlite:////app/data/jeve.db
     volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U jeve"]
-      interval: 10s
-      retries: 5
+      - ./data:/app/data
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
 
-  # redis:
-  #   image: redis:7-alpine
-  #   restart: unless-stopped
-
-volumes:
-  pgdata:
+# 说明：早期版本这里配了 postgres + redis，但实际代码只用了 SQLite，
+# 也没装 psycopg 驱动，那套起不来。多用户/多实例部署那天再引入。

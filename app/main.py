@@ -16,13 +16,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s - %(message)s",
 )
-# alembic 每次启动都会刷 7 行「setup plugin ...」，纯噪音。
-# 必须在 basicConfig 之后、任何 alembic 调用之前设置——env.py 里的
-# fileConfig() 会把 logger 的 disabled 重置回 0，所以在那边设不管用。
-logging.getLogger("alembic.runtime.plugins").disabled = True
-logging.getLogger("alembic.autogenerate").disabled = True
-# 但「真的改了库」要让人看见
-logging.getLogger("alembic.runtime.migration").setLevel(logging.INFO)
+# alembic 的噪音日志在 app/db.py 模块级就压掉了（web/bootstrap/脚本共用）
 log = logging.getLogger("app")
 
 
