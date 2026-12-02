@@ -27,7 +27,6 @@ const state = {
   health: {},
   charRows: [],
   contractFilter: "active",
-  skillCharacter: "",
   loading: false,
 };
 
@@ -1318,8 +1317,10 @@ async function loadComparison() {
 // ---------- 技能 ----------
 async function loadSkills() {
   const panel = $("skillPanel");
+  // 跟随全局角色选择（顶部下拉 / 点角色卡），不再维护独立的下拉：
+  // 两处各管各的会让人以为「点了卡片没反应」
   const params = new URLSearchParams({ page_size: "300" });
-  if (state.skillCharacter) params.set("character_id", state.skillCharacter);
+  if (state.characterId) params.set("character_id", state.characterId);
 
   let body;
   try {
@@ -1341,6 +1342,10 @@ async function loadSkills() {
         : `<div class="ws-item"><span>队列</span><strong class="muted">空</strong></div>`
     }
   `;
+
+  $("skillScope").textContent = state.characterId
+    ? `当前角色：${(state.me?.characters || []).find((c) => String(c.id) === String(state.characterId))?.name || ""}`
+    : "全部角色合计";
 
   $("skillGroups").innerHTML = groups
     .slice(0, 10)
@@ -1384,7 +1389,7 @@ function fmtDuration(seconds) {
 
 async function showSkillQueue() {
   const params = new URLSearchParams();
-  if (state.skillCharacter) params.set("character_id", state.skillCharacter);
+  if (state.characterId) params.set("character_id", state.characterId);
   const body = await api("/api/skills/queue?" + params.toString());
   const rows = body.data || [];
   const meta = body.meta || {};
@@ -1812,20 +1817,7 @@ function bind() {
     el.addEventListener(event, handler);
   };
 
-  // 技能面板的角色下拉：和顶部 ownerSelect 用同一批数据
-  const skillSel = $("skillCharacter");
-  if (skillSel) {
-    skillSel.innerHTML =
-      `<option value="">全部角色</option>` +
-      (state.me?.characters || [])
-        .map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`)
-        .join("");
-    skillSel.value = state.skillCharacter || "";
-    skillSel.onchange = () => {
-      state.skillCharacter = skillSel.value;
-      loadSkills().catch((err) => pushLog("error", String(err.message || err)));
-    };
-  }
+  // 技能面板跟随全局角色，不再单独维护下拉（见 loadSkills 的注释）
 
   on("btnDevices", "click", () =>
     openDevices().catch((err) => pushLog("error", String(err.message || err)))

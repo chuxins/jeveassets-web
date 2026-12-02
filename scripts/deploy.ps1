@@ -52,8 +52,21 @@ try {
         if ($Message) {
             Step "有未提交改动，按 -Message 提交"
             git add -A
-            git -c user.name='jeve-web' -c user.email='dev@eve-toolsbot.com' commit -q -m $Message
-            Step "已提交：$Message"
+            # 用 -F 从临时文件读消息：多行 + 中文引号直接塞进 -m 会被 PowerShell
+            # 拆成多个参数，git 把它们当成 pathspec（"error: pathspec 'state.characterId'
+            # did not match any file(s)"），提交静默失败但脚本继续跑。
+            $msgFile = Join-Path $env:TEMP 'jeve-commit-msg.txt'
+            [System.IO.File]::WriteAllText(
+                $msgFile, $Message, (New-Object System.Text.UTF8Encoding($false))
+            )
+            $commitOut = git -c user.name='jeve-web' -c user.email='dev@eve-toolsbot.com' commit -q -F $msgFile 2>&1
+            Remove-Item $msgFile -ErrorAction SilentlyContinue
+            if ($LASTEXITCODE -ne 0) {
+                $commitOut | ForEach-Object { Write-Host "    $_" }
+                Fail "提交失败"
+                exit 1
+            }
+            Step "已提交：$($Message.Split("`n")[0])"
             $dirty = git status --porcelain
         }
         elseif (-not $Force) {

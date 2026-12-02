@@ -36,6 +36,31 @@ const referencd = new Set();
  */
 function matchElements(html, selector) {
   if (!html) return [];
+
+  // `.class` 选择器：按开始标签切分，顺便把 data-* 解析成 dataset。
+  // 不解析 dataset 的话，角色卡的 data-cid 永远是空串，点击后 state.characterId
+  // 变成""，测试看起来「点了没反应」——但真实浏览器里是好的。
+  if (selector.startsWith(".")) {
+    const cls = selector.slice(1);
+    const tagRe = new RegExp(
+      `<[a-z][^>]*class="[^"]*\\b${cls}\\b[^"]*"[^>]*>`,
+      "gi"
+    );
+    const found = [];
+    let m;
+    while ((m = tagRe.exec(html))) {
+      const el = makeEl(`${cls}-${found.length}`);
+      const attrRe = /data-([\w-]+)="([^"]*)"/g;
+      let a;
+      while ((a = attrRe.exec(m[0]))) {
+        const key = a[1].replace(/-(\w)/g, (_, c) => c.toUpperCase());
+        el.dataset[key] = a[2];
+      }
+      found.push(el);
+    }
+    if (found.length) return found;
+  }
+
   let count = 0;
   if (selector.startsWith(".")) {
     const cls = selector.slice(1);
@@ -752,6 +777,29 @@ async function runChecks() {
     const groupHtml = groups ? String(groups.innerHTML || "") : "";
     const hasGroups = groupHtml.includes("skill-group");
     checks.push(["技能分组", hasGroups, hasGroups ? "已渲染分组条" : "缺分组"]);
+  }
+
+  // 点角色卡 → 技能面板必须跟着切到那个角色（不能还用「全部」）
+  {
+    const box = store.get("charCards");
+    const cards = box ? box.querySelectorAll(".char-card") : [];
+    // 卡片顺序：第 0 张是「全部」，第 1 张才是第一个角色
+    const target = cards[1];
+    if (target && target._handlers && target._handlers.click) {
+      const before = fetchCalls.length;
+      target._handlers.click();
+      await wait(120);
+      const after = fetchCalls.slice(before);
+      const skillCall = [...fetchCalls].reverse().find((u) => u.includes("/api/skills?"));
+      const hasChar = skillCall && /character_id=\d+/.test(skillCall);
+      checks.push([
+        "技能跟随角色",
+        Boolean(hasChar),
+        hasChar ? `请求带上了 ${(skillCall.match(/character_id=\d+/) || [])[0]}` : `最近一次技能请求没带角色：${skillCall || "无"}`,
+      ]);
+    } else {
+      checks.push(["技能跟随角色", false, "角色卡没绑定点击"]);
+    }
   }
 
   report(checks);
