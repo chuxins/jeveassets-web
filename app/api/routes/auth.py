@@ -5,35 +5,22 @@ import json
 import logging
 from urllib.parse import quote
 
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Response
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import current_user
+from app.api.deps import current_session, current_user, issue_session, revoke_session
 from app.core.config import settings
-from app.db import get_db
-from app.models import Character, User
+from app.db import get_db, utcnow
+from app.models import Character, User, UserSession
 from app.schemas import CharacterOut, MeOut
-from app.security import encrypt_str, read_session, sign_session
+from app.security import encrypt_str
 from app.services import mock
 from app.services.esi import oauth, scopes as scope_defs
 
 log = logging.getLogger(__name__)
 router = APIRouter(tags=["auth"])
-
-
-def _set_session(response: Response, user_id: int) -> None:
-    token = sign_session({"uid": user_id})
-    response.set_cookie(
-        settings.session_cookie,
-        token,
-        max_age=settings.session_max_age,
-        httponly=True,
-        samesite="lax",
-        secure=settings.cookie_secure,
-        path="/",
-    )
 
 
 @router.get("/auth/login")
@@ -49,10 +36,12 @@ def callback(
     code: str | None = None,
     state: str | None = None,
     error: str | None = None,
+    request: Request = None,  # type: ignore[assignment]
     db: Session = Depends(get_db),
     jeve_session: str | None = Cookie(default=None, alias=settings.session_cookie),
+    jeve_device: str | None = Cookie(default=None, alias=settings.device_cookie),
 ) -> RedirectResponse:
-    return _handle_callback(code, state, error, db, jeve_session)
+    return _handle_callback(code, state, error, db, request, jeve_session, jeve_device)
 
 
 @router.get("/callback", include_in_schema=False)
@@ -60,26 +49,31 @@ def callback_alias(
     code: str | None = None,
     state: str | None = None,
     error: str | None = None,
+    request: Request = None,  # type: ignore[assignment]
     db: Session = Depends(get_db),
     jeve_session: str | None = Cookie(default=None, alias=settings.session_cookie),
+    jeve_device: str | None = Cookie(default=None, alias=settings.device_cookie),
 ) -> RedirectResponse:
     """EVE 开发者站点注册的 callback 是 `http://localhost/callback`（无 /auth 前缀）。
 
     redirect_uri 必须与注册值逐字节一致，所以这里给同一个处理逻辑挂一个别名，
     而不是要求用户去改开发者站点。
     """
-    return _handle_callback(code, state, error, db, jeve_session)
+    return _handle_callback(code, state, error, db, request, jeve_session, jeve_device)
 
 
-def _session_uid(raw: str | None) -> int | None:
-    """从会话 cookie 里取当前 user id；没有或不合法就返回 None。"""
-    payload = read_session(raw)
-    if not payload or "uid" not in payload:
+def _session_uid(db: Session, raw: str | None) -> int | None:
+    """从会话 cookie 里取当前 user id。
+
+    cookie 现在就是一个随机会话 id，要查 `user_sessions` 才知道是谁；
+    已失效（登出/被踢）的会话一律当没登录。
+    """
+    if not raw:
         return None
-    try:
-        return int(payload["uid"])
-    except (TypeError, ValueError):
+    session = db.get(UserSession, raw)
+    if session is None or session.revoked_at is not None:
         return None
+    return session.user_id
 
 
 def _resolve_user(db: Session, claims: dict, raw_session: str | None = None) -> User:
@@ -95,7 +89,7 @@ def _resolve_user(db: Session, claims: dict, raw_session: str | None = None) -> 
     2. 否则复用库里第一个 user（单用户部署，重新登录不该造新用户）；
     3. 库是空的才建第一个。
     """
-    uid = _session_uid(raw_session)
+    uid = _session_uid(db, raw_session)
     if uid:
         current = db.get(User, uid)
         if current is not None:
@@ -117,7 +111,9 @@ def _handle_callback(
     state: str | None,
     error: str | None,
     db: Session,
+    request: Request | None = None,
     raw_session: str | None = None,
+    raw_device: str | None = None,
 ) -> RedirectResponse:
     # 用户在 EVE 授权页点了拒绝，或 EVE 自己出错（如 redirect_uri 不匹配）
     if error:
@@ -168,7 +164,8 @@ def _handle_callback(
         return _login_fail(f"保存角色失败：{exc}")
 
     response = RedirectResponse("/", status_code=302)
-    _set_session(response, user.id)
+    if request is not None:
+        issue_session(response, request, db, user, raw_device)
     _kickoff_refresh(character.id, db)
     return response
 
@@ -222,7 +219,11 @@ def _login_fail(message: str) -> RedirectResponse:
 
 
 @router.post("/auth/mock")
-def mock_login(db: Session = Depends(get_db)) -> Response:
+def mock_login(
+    request: Request,
+    db: Session = Depends(get_db),
+    jeve_device: str | None = Cookie(default=None, alias=settings.device_cookie),
+) -> Response:
     if not settings.mock_mode:
         raise HTTPException(status_code=403, detail="Mock 模式未开启")
     mock.seed(db)
@@ -233,15 +234,90 @@ def mock_login(db: Session = Depends(get_db)) -> Response:
         ),
         media_type="application/json",
     )
-    _set_session(response, user.id)
+    issue_session(response, request, db, user, jeve_device)
     return response
 
 
 @router.post("/auth/logout")
-def logout() -> Response:
+def logout(
+    request: Request,
+    db: Session = Depends(get_db),
+    jeve_session: str | None = Cookie(default=None, alias=settings.session_cookie),
+) -> Response:
+    """登出：撤销这条会话（不是只删 cookie——那样服务端还以为有效）。"""
+    revoke_session(db, jeve_session)
     response = Response(content=json.dumps({"ok": True}), media_type="application/json")
     response.delete_cookie(settings.session_cookie, path="/")
     return response
+
+
+# ---------- 设备管理 ----------
+
+@router.get("/sessions")
+def list_sessions(
+    pair: tuple[User, UserSession] = Depends(current_session),
+    db: Session = Depends(get_db),
+) -> dict:
+    """当前账号的所有活跃会话（= 已登录设备）。"""
+    user, mine = pair
+    rows = list(
+        db.scalars(
+            select(UserSession)
+            .where(UserSession.user_id == user.id, UserSession.revoked_at.is_(None))
+            .order_by(UserSession.last_seen_at.desc())
+        )
+    )
+    data = [
+        {
+            "id": s.id,
+            "device_label": s.device_label,
+            "ip": s.ip,
+            "user_agent": s.user_agent,
+            "created_at": s.created_at,
+            "last_seen_at": s.last_seen_at,
+            "current": s.id == mine.id,
+        }
+        for s in rows
+    ]
+    return {"data": data, "meta": {"count": len(data), "single_device": settings.single_device}}
+
+
+@router.delete("/sessions/{session_id}")
+def revoke_one(
+    session_id: str,
+    pair: tuple[User, UserSession] = Depends(current_session),
+    db: Session = Depends(get_db),
+) -> dict:
+    """踢掉指定设备。踢自己等于登出。"""
+    user, _ = pair
+    row = db.get(UserSession, session_id)
+    if row is None or row.user_id != user.id:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if row.revoked_at is None:
+        row.revoked_at = utcnow()
+        db.commit()
+    return {"ok": True, "id": session_id, "self": session_id == pair[1].id}
+
+
+@router.delete("/sessions")
+def revoke_others(
+    pair: tuple[User, UserSession] = Depends(current_session),
+    db: Session = Depends(get_db),
+) -> dict:
+    """踢掉除当前设备以外的所有会话。"""
+    user, mine = pair
+    count = 0
+    for row in db.scalars(
+        select(UserSession).where(
+            UserSession.user_id == user.id,
+            UserSession.revoked_at.is_(None),
+            UserSession.id != mine.id,
+        )
+    ):
+        row.revoked_at = utcnow()
+        count += 1
+    db.commit()
+    return {"ok": True, "revoked": count}
 
 
 @router.get("/api/me", response_model=MeOut)

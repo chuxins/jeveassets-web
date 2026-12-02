@@ -292,6 +292,30 @@ function fakeFetch(url) {
       ],
       summary: { total: 2, ok: 1, degraded: 1, broken: 0, net_worth: 1.7e9, asset_value: 1.2e9, wallet: 5e8, asset_count: 110 },
     };
+  } else if (u.includes("/sessions")) {
+    body = {
+      data: [
+        {
+          id: "sess-current",
+          device_label: "Chrome / Windows",
+          ip: "127.0.0.1",
+          user_agent: "test",
+          created_at: "2026-12-02T10:00:00",
+          last_seen_at: "2026-12-02T10:30:00",
+          current: true,
+        },
+        {
+          id: "sess-other",
+          device_label: "Safari / iOS",
+          ip: "1.2.3.4",
+          user_agent: "test",
+          created_at: "2026-12-01T08:00:00",
+          last_seen_at: "2026-12-01T20:00:00",
+          current: false,
+        },
+      ],
+      meta: { count: 2, single_device: false },
+    };
   } else if (u.includes("/api/settings")) {
     body = { data: { hidden_columns: [] } };
   } else if (u.includes("/api/contracts/")) {
@@ -567,6 +591,29 @@ async function runChecks() {
     const hasTag = html.includes("tag-chip") && html.includes("待售");
     checks.push(["标签渲染", hasTag, hasTag ? "胶囊已渲染" : "缺标签列"]);
     checks.push(["列按钮", Boolean(store.get("btnColumns")), store.get("btnColumns") ? "存在" : "缺 btnColumns"]);
+  }
+
+// 设备面板：点「设备」应弹出列表，且当前设备没有踢出按钮
+  {
+    const btn = store.get("btnDevices");
+    const host = store.get("modalHost");
+    if (btn && btn._handlers && btn._handlers.click) {
+      host.hidden = true;
+      host.innerHTML = "";
+      btn._handlers.click();
+      await wait(60);
+      const html = String(host.innerHTML || "");
+      const opened = !host.hidden && html.includes("device-row");
+      checks.push(["设备面板打开", opened, opened ? "列出了设备" : "没打开"]);
+      const hasKick = html.includes("data-kick");
+      checks.push(["可踢出其他设备", hasKick, hasKick ? "有踢出按钮" : "缺踢出按钮"]);
+      // 当前设备不该出现踢出按钮（踢自己等于登出，容易误操作）
+      const currentSection = html.split("device-row").find((s) => s.includes("当前设备")) || "";
+      const currentHasKick = currentSection.includes("data-kick");
+      checks.push(["当前设备不可踢", !currentHasKick, currentHasKick ? "当前设备也有踢出按钮" : "正确"]);
+    } else {
+      checks.push(["设备面板打开", false, "btnDevices 没绑定"]);
+    }
   }
 
   report(checks);

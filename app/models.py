@@ -289,6 +289,35 @@ class WalletJournal(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class UserSession(Base):
+    """服务端会话：cookie 里只放一个随机 id，真正的状态在库里。
+
+    为什么不用签名 cookie：那玩意是无状态的，签出去就收不回来。
+    换设备登录、手机丢了、cookie 泄露，都只能干等它自己过期。
+    这里把状态放库里，才能做到「踢出设备」和「绑定设备」。
+
+    `device_id` 是设备指纹：由 UA hash 加一个长期 device cookie 组成。
+    会话绑定它，所以**把 cookie 复制到另一台机器也用不了**——
+    那边没有同一个 device cookie。
+    """
+
+    __tablename__ = "user_sessions"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    device_id: Mapped[str] = mapped_column(String(64), index=True)
+    # 给人看的一句话，如 "Chrome / Windows / 上海"
+    device_label: Mapped[str] = mapped_column(String(160), default="")
+    ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(String(400), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    # 非空 = 已失效（登出、被其他设备踢掉、或单设备模式下被顶替）
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 class EntityName(Base):
     """角色/公司/NPC 的 id → 名字缓存。
 

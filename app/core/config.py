@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     cookie_secure: bool = False
     session_cookie: str = "jeve_session"
     session_max_age: int = 60 * 60 * 24 * 14  # 14 天
+    # 设备指纹 cookie：比会话活得久，这样重新登录还是同一台设备
+    device_cookie: str = "jeve_device"
+    device_max_age: int = 60 * 60 * 24 * 365  # 1 年
+    # 单设备模式：新设备登录时把该账号的其他会话全部踢掉
+    single_device: bool = False
 
     # --- ESI ---
     esi_client_id: str = ""

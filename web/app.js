@@ -135,6 +135,7 @@ async function boot() {
   $("loginBar").hidden = true;
   $("app").hidden = false;
   $("btnLogout").hidden = false;
+  $("btnDevices").hidden = false;
   // 已登录时顶部显示「＋ 添加角色」，走同一个 /auth/login（会再授权一个角色）
   $("btnAddCharacter").hidden = !state.me.esi_configured;
   $("brandSub").textContent = state.me.mock_mode
@@ -982,6 +983,7 @@ function showModal({
   danger = false,
   validate = null,
   collect = null, // 确认时调用，返回值作为 Promise 的结果
+  onOpen = null, // 弹窗渲染完、还没关闭时调用，用来绑内部按钮
 } = {}) {
   return new Promise((resolve) => {
     const host = $("modalHost");
@@ -1061,7 +1063,116 @@ function showModal({
     }
     check();
     document.addEventListener("keydown", onKey);
+    if (onOpen) {
+      try {
+        onOpen(host);
+      } catch (err) {
+        pushLog("error", String(err.message || err));
+      }
+    }
   });
+}
+
+// ---------- 设备管理 ----------
+async function openDevices() {
+  let body;
+  try {
+    body = await api("/sessions");
+  } catch (err) {
+    pushLog("error", `读取设备失败：${err.message || err}`);
+    return;
+  }
+  const rows = body.data || [];
+  const meta = body.meta || {};
+
+  const html = `
+    <p class="modal-note">
+      一个账号可以有多台设备登录。会话存在服务端，
+      踢掉之后那台设备的 cookie 立刻作废——不用等它自己过期。
+    </p>
+    ${meta.single_device ? `<p class="modal-warn">当前开启了「单设备模式」：新设备登录会把其他设备踢下线。</p>` : ""}
+    <div class="device-list">
+      ${rows
+        .map(
+          (s) => `
+        <div class="device-row ${s.current ? "current" : ""}">
+          <div class="device-main">
+            <span class="device-name">${escapeHtml(s.device_label || "未知设备")}</span>
+            ${s.current ? `<span class="device-tag">当前设备</span>` : ""}
+            <span class="device-meta">${escapeHtml(s.ip || "-")} · ${fmtAgo(s.last_seen_at)}</span>
+          </div>
+          ${
+            s.current
+              ? ""
+              : `<button class="btn ghost tiny" data-kick="${s.id}"
+                   data-label="${escapeHtml(s.device_label || "")}">踢出</button>`
+          }
+        </div>`
+        )
+        .join("")}
+    </div>
+    ${
+      rows.length > 1
+        ? `<button class="btn ghost" id="kickOthers" style="margin-top:10px">踢出其他所有设备</button>`
+        : ""
+    }`;
+
+  const closed = await showModal({
+    title: `已登录设备（${rows.length}）`,
+    html,
+    confirmText: "关闭",
+    cancelText: "",
+    onOpen: (host) => {
+      const refresh = () => {
+        // 先关掉当前弹窗再重开，省得手写局部刷新
+        const okBtn = host.querySelector("#modalOk");
+        if (okBtn) okBtn.click();
+        setTimeout(openDevices, 80);
+      };
+      for (const btn of host.querySelectorAll("[data-kick]")) {
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          try {
+            await api(`/sessions/${btn.dataset.kick}`, { method: "DELETE" });
+            pushLog("ok", `已踢出「${btn.dataset.label || "设备"}」`);
+            refresh();
+          } catch (err) {
+            pushLog("error", `踢出失败：${err.message || err}`);
+            btn.disabled = false;
+          }
+        });
+      }
+      const all = host.querySelector("#kickOthers");
+      if (all) {
+        all.addEventListener("click", async () => {
+          all.disabled = true;
+          try {
+            const r = await api("/sessions", { method: "DELETE" });
+            pushLog("ok", `已踢出 ${r.revoked} 台其他设备`);
+            refresh();
+          } catch (err) {
+            pushLog("error", `操作失败：${err.message || err}`);
+            all.disabled = false;
+          }
+        });
+      }
+    },
+  });
+  return closed;
+}
+
+/** 「3 分钟前」这种相对时间，比绝对时间戳好读。 */
+function fmtAgo(value) {
+  if (!value) return "未知";
+  const t = new Date(String(value).endsWith("Z") ? value : value + "Z").getTime();
+  if (Number.isNaN(t)) return String(value);
+  const diff = Math.max(0, Date.now() - t);
+  const min = Math.floor(diff / 60000);
+  if (min < 1) return "刚刚";
+  if (min < 60) return `${min} 分钟前`;
+  const hour = Math.floor(min / 60);
+  if (hour < 24) return `${hour} 小时前`;
+  return `${Math.floor(hour / 24)} 天前`;
 }
 
 /** 删除角色：网页内弹窗 + 输入角色名确认。 */
@@ -1500,6 +1611,9 @@ function bind() {
     el.addEventListener(event, handler);
   };
 
+  on("btnDevices", "click", () =>
+    openDevices().catch((err) => pushLog("error", String(err.message || err)))
+  );
   on("btnLogout", "click", doLogout);
   on("btnUpdate", "click", triggerUpdate);
   on("btnCloseLog", "click", () => {

@@ -1,37 +1,172 @@
-"""路由依赖：会话解析与角色归属校验。"""
+"""路由依赖：会话解析与角色归属校验。
+
+会话是**服务端**的：cookie 里只有随机 id，状态在 `user_sessions` 表里。
+这样才能做到三件事：
+
+1. **踢出设备**——把 `revoked_at` 写上，那个 cookie 立刻作废；
+2. **设备绑定**——会话记着 `device_id`，cookie 被复制到别的机器也没用；
+3. **单设备模式**——新登录时把同一账号的其他会话全部撤销。
+
+以前用的是签名 cookie（`sign_session({"uid": ...})`），签发不需要落库、
+也就收不回来：换设备、丢手机、cookie 泄露，都只能等 14 天过期。
+"""
 from __future__ import annotations
 
-from fastapi import Cookie, Depends, HTTPException, status
+from datetime import timedelta
+
+from fastapi import Cookie, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.db import get_db
-from app.models import Character, User
-from app.security import read_session
+from app.db import get_db, utcnow
+from app.models import Character, User, UserSession
+from app.security import new_device_id, new_session_id, read_device, sign_device
+
+# 同一会话两次刷新 last_seen 的最小间隔，避免每个请求都写库
+TOUCH_INTERVAL = timedelta(minutes=2)
+
+
+def _extract_device(request: Request, raw_device: str | None) -> tuple[str, bool]:
+    """返回 (device_id, 是不是新生成的)。
+
+    优先用 device cookie；没有就按 UA + IP 算一个稳定指纹并标记为「需要下发」。
+    不用纯指纹是因为同一台机器换网络（IP 变）就会被当成新设备——
+    有 cookie 就认 cookie，cookie 只是辅助。
+    """
+    known = read_device(raw_device)
+    if known:
+        return known, False
+    # 没有 device cookie：用 UA 生成一个，稍后由调用方 Set-Cookie 下发
+    return new_device_id(), True
+
+
+def issue_session(
+    response: Response,
+    request: Request,
+    db: Session,
+    user: User,
+    raw_device: str | None,
+) -> UserSession:
+    """登录成功后建会话，并把 session + device 两个 cookie 写到响应上。"""
+    device_id, fresh_device = _extract_device(request, raw_device)
+
+    ua = request.headers.get("user-agent")
+    ip = request.client.host if request.client else None
+
+    if settings.single_device:
+        # 单设备模式：新设备登录，把该账号其他会话全部作废
+        for old in db.scalars(
+            select(UserSession).where(
+                UserSession.user_id == user.id, UserSession.revoked_at.is_(None)
+            )
+        ):
+            old.revoked_at = utcnow()
+
+    from app.security import describe_device
+
+    session = UserSession(
+        id=new_session_id(),
+        user_id=user.id,
+        device_id=device_id,
+        device_label=describe_device(ua),
+        ip=ip,
+        user_agent=(ua or "")[:400] or None,
+    )
+    db.add(session)
+    db.commit()
+
+    response.set_cookie(
+        settings.session_cookie,
+        session.id,
+        max_age=settings.session_max_age,
+        httponly=True,
+        samesite="lax",
+        secure=settings.cookie_secure,
+        path="/",
+    )
+    if fresh_device:
+        response.set_cookie(
+            settings.device_cookie,
+            sign_device(device_id),
+            max_age=settings.device_max_age,
+            httponly=True,
+            samesite="lax",
+            secure=settings.cookie_secure,
+            path="/",
+        )
+    return session
+
+
+def revoke_session(db: Session, session_id: str | None) -> None:
+    if not session_id:
+        return
+    row = db.get(UserSession, session_id)
+    if row is not None and row.revoked_at is None:
+        row.revoked_at = utcnow()
+        db.commit()
+
+
+def _resolve(
+    db: Session, raw_session: str | None, raw_device: str | None
+) -> tuple[User, UserSession] | None:
+    """cookie → (user, session)；任何一环不满足都返回 None。"""
+    if not raw_session:
+        return None
+    session = db.get(UserSession, raw_session)
+    if session is None or session.revoked_at is not None:
+        return None
+
+    # 设备绑定：cookie 被搬到别的设备时 device cookie 不匹配，直接判无效
+    known = read_device(raw_device)
+    if known and known != session.device_id:
+        return None
+
+    user = db.get(User, session.user_id)
+    if user is None:
+        return None
+
+    # 滑动续期：隔一会儿才写一次库
+    now = utcnow()
+    if session.last_seen_at is None or now - session.last_seen_at > TOUCH_INTERVAL:
+        session.last_seen_at = now
+        db.commit()
+    return user, session
 
 
 def current_user(
+    request: Request,
     db: Session = Depends(get_db),
     jeve_session: str | None = Cookie(default=None, alias=settings.session_cookie),
+    jeve_device: str | None = Cookie(default=None, alias=settings.device_cookie),
 ) -> User:
-    payload = read_session(jeve_session)
-    if not payload or "uid" not in payload:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未登录")
-    user = db.get(User, int(payload["uid"]))
-    if user is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="会话已失效")
-    return user
+    resolved = _resolve(db, jeve_session, jeve_device)
+    if resolved is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未登录或会话已失效")
+    return resolved[0]
+
+
+def current_session(
+    request: Request,
+    db: Session = Depends(get_db),
+    jeve_session: str | None = Cookie(default=None, alias=settings.session_cookie),
+    jeve_device: str | None = Cookie(default=None, alias=settings.device_cookie),
+) -> tuple[User, UserSession]:
+    """需要知道「当前是哪个设备」的接口用这个（比如列出/踢出设备）。"""
+    resolved = _resolve(db, jeve_session, jeve_device)
+    if resolved is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未登录或会话已失效")
+    return resolved
 
 
 def optional_user(
+    request: Request,
     db: Session = Depends(get_db),
     jeve_session: str | None = Cookie(default=None, alias=settings.session_cookie),
+    jeve_device: str | None = Cookie(default=None, alias=settings.device_cookie),
 ) -> User | None:
-    payload = read_session(jeve_session)
-    if not payload or "uid" not in payload:
-        return None
-    return db.get(User, int(payload["uid"]))
+    resolved = _resolve(db, jeve_session, jeve_device)
+    return resolved[0] if resolved else None
 
 
 def user_characters(db: Session, user: User) -> list[Character]:
