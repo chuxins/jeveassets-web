@@ -630,16 +630,98 @@ https://eve-toolsbot.com/callback
 
 改之前 `/auth/login` 会 302 到 EVE，然后 EVE 报 redirect_uri 不匹配。
 
-### 更新部署
+### 更新部署：一条命令
 
 ```powershell
-# 本地打包 → 上传 → 解压 → 重启
-git archive --format=tar.gz -o "$env:TEMP\jeve-web.tar.gz" HEAD
-scp "$env:TEMP\jeve-web.tar.gz" root@47.108.149.69:/tmp/
-ssh root@47.108.149.69 "tar -xzf /tmp/jeve-web.tar.gz -C /srv/jeve-web && systemctl restart jeve-web"
+.\scripts\deploy.ps1
 ```
 
-`.env` 和 `data/` 不在包里，解压不会覆盖它们。
+它依次做：
+
+```
+1. 工作区检查      有未提交改动就拦下来（或用 -Message 顺带提交）
+2. push 到 GitHub  自动绕开失效的 127.0.0.1:7877 代理
+3. 打包            git archive → 校验包里没有 .env / data/
+4. 上传            scp 到 /tmp/jeve-web.tar.gz
+5. 服务器部署      解压 → 依赖比对 → 迁移 → 重启 → 健康检查
+6. 外网确认        https://eve-toolsbot.com/healthz
+```
+
+实测一遍的完整输出：
+
+```
+[deploy] 本地版本 e55b45d
+[deploy] 推送到 GitHub ...
+       28f3c76..e55b45d  main -> main
+[deploy] 打包完成 234.4 KB（e55b45d）
+[deploy] 上传到服务器 ... 上传完成
+[deploy] 服务器执行 deploy.sh ...
+    [deploy] 回滚备份：/tmp/jeve-web.backup.181926
+    [deploy] 依赖未变，跳过 pip
+    [deploy] 应用数据库迁移 ...
+    [deploy] 重启 jeve-web ...
+    [deploy] 健康检查通过
+[deploy] 外网检查 200
+```
+
+有用的参数：
+
+```powershell
+.\scripts\deploy.ps1 -Message "feat: xxx"   # 顺带提交
+.\scripts\deploy.ps1 -SkipPush              # 本地已推过，只部署
+```
+
+### 为什么服务器不直接 `git pull`
+
+**这台服务器连不上 github.com**。诊断结果：
+
+```
+DNS        github.com → 20.205.243.166   ✓ 能解析
+TCP 443    handshake 超时                 ✗ 不通
+curl       Host resolved, Trying ... 卡住  ✗
+```
+
+DNS 正常但 TCP 握手被阻断，属于网络层限制，服务器侧没有解法。
+
+所以链路是「Windows 打包 → scp → 服务器解压」，GitHub 只承担代码备份与协作，
+不参与服务器部署路径。
+
+### 服务器侧脚本做什么
+
+`deploy.sh`（接收 tar 包）：
+
+```
+0. 前置检查    包存在、venv 在、包里没有 .env / data/
+1. 记指纹      requirements.txt 的 sha256（判断要不要 pip）
+2. 备份        app/ migrations/ requirements.txt alembic.ini → /tmp/jeve-web.backup.HHMMSS
+3. 解压        写 .deployed-commit 方便下次比对
+4. 依赖        指纹变了才 pip install
+5. 迁移        alembic upgrade head（失败就停，不让 systemd 反复重启）
+6. 重启        systemctl restart jeve-web
+7. 健康检查    5 次重试，失败打印 journal 和回滚命令
+```
+
+失败时会打印：
+
+```
+回滚：cp -a /tmp/jeve-web.backup.181926/* /srv/jeve-web/ && systemctl restart jeve-web
+```
+
+`.env` 和 `data/` 不在包里（在 `.gitignore` 里），解压不会覆盖配置和数据库。
+
+### 两个 Windows 坑
+
+**① `.ps1` 必须带 UTF-8 BOM**
+
+PowerShell 5.1 读无 BOM 的 UTF-8 脚本会按 GBK 解析，中文字符串变成乱码，
+**脚本前半段会被解析破坏而静默跳过**——表现是「只有最后两行输出，中间什么都没执行」。
+
+**② `$ErrorActionPreference` 不能设 `Stop`**
+
+`git push` / `scp` / `ssh` 都往 stderr 写正常进度（`To https://...`、传输统计）。
+在 `Stop` 模式下 PS 5.1 把这些当致命错误，脚本会中途断在 push 那一步。
+
+现在用 `Continue`，每个外部命令自己检查 `$LASTEXITCODE`。
 
 ## 点「更新数据」会发生什么
 
