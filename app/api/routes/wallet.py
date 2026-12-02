@@ -150,11 +150,17 @@ def journal(
 ) -> dict[str, Any]:
     """钱包流水：收入/支出/净额 + 按类型聚合 + 明细分页。
 
-    `exclude_transfers=true` 剔除小号搬钱、公司账户调拨这类内部腾挪，
+    `exclude_transfers=true` 只剔除**本设备已登录角色之间**的相互转账，
     剩下的才是真实经营收支。
+
+    注意「本设备」这三个字：`resolve_character_scope` 已经按设备过滤过了，
+    所以 `own_esi_ids` 里只有这台设备看得到的角色。别的设备上的号转给你的钱，
+    在这里算外部收入——那台设备的账本里看不到它们，这里也不该当内部腾挪。
     """
     characters = resolve_character_scope(db, user, character_id)
     ids = [c.id for c in characters]
+    # 主键 → ESI id：判断「对手方是不是自己人」要用后者
+    own_esi_ids = {c.id: c.character_id for c in characters}
     days = min(90, max(1, int(days or 30)))
     page = max(1, int(page or 1))
     page_size = min(500, max(1, int(page_size or 50)))
@@ -230,5 +236,7 @@ def journal(
     return {
         "data": data,
         "meta": {"total": total, "page": page, "page_size": page_size},
-        "stats": journal_stats(db, ids, days=days, exclude_transfers=exclude_transfers),
+        "stats": journal_stats(
+            db, ids, days=days, exclude_transfers=exclude_transfers, own_esi_ids=own_esi_ids
+        ),
     }

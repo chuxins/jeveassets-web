@@ -258,15 +258,41 @@ INTERNAL_TRANSFER_TYPES: frozenset[str] = frozenset(
 )
 
 
+def _counterparty(row: WalletJournal, own_esi_id: int | None) -> int | None:
+    """这笔流水里「对方」的 id。
+
+    我方可能是 first_party 也可能是 second_party，看它跟自己的 esi id 对得上哪个。
+    两个都不是自己（数据异常）就返回 None，当作看不清对方是谁。
+    """
+    if own_esi_id is None:
+        return None
+    if row.first_party_id == own_esi_id:
+        return row.second_party_id
+    if row.second_party_id == own_esi_id:
+        return row.first_party_id
+    return None
+
+
 def journal_stats(
     db: Session,
     character_ids: list[int],
     days: int = 30,
     exclude_transfers: bool = False,
+    own_esi_ids: dict[int, int] | None = None,
 ) -> dict[str, Any]:
     """最近 N 天的收入 / 支出 / 净额，以及按类型聚合的 Top 条目。
 
-    `exclude_transfers=True` 时剔除 `INTERNAL_TRANSFER_TYPES`，只留真实经营收支。
+    `exclude_transfers=True` 时，只剔除**对手方也是本设备角色**的转账。
+
+    为什么不是「按类型一刀切」：`player_donation` 这种类型既可能是自己两个号
+    之间倒钱，也可能是朋友给你转的——前者是内部腾挪，后者是真实收入，
+    按类型全砍会把真实收入也算没。判据必须是**对手方是不是自己人**。
+
+    `own_esi_ids` 是 `{角色主键: ESI character_id}`，由调用方按**当前设备可见
+    的角色**构造。别的设备上的角色不算「自己人」——那台设备的账本里看不到它们，
+    在这里也不该被当成内部转账。
+
+    没有 `own_esi_ids` 时退回老行为（按类型全砍），保证 CLI 脚本和旧调用不炸。
     """
     if not character_ids:
         return {
@@ -277,14 +303,34 @@ def journal_stats(
             "by_type": [],
             "count": 0,
             "excluded_types": sorted(INTERNAL_TRANSFER_TYPES) if exclude_transfers else [],
+            "excluded_count": 0,
         }
     since = utcnow() - timedelta(days=days)
     stmt = select(WalletJournal).where(
         WalletJournal.character_id.in_(character_ids), WalletJournal.date >= since
     )
-    if exclude_transfers:
-        stmt = stmt.where(WalletJournal.ref_type.notin_(list(INTERNAL_TRANSFER_TYPES)))
     rows = list(db.scalars(stmt))
+
+    excluded_count = 0
+    if exclude_transfers:
+        if own_esi_ids is None:
+            # 老行为：不知道谁是「自己人」，只能按类型全砍
+            rows = [r for r in rows if r.ref_type not in INTERNAL_TRANSFER_TYPES]
+        else:
+            self_ids = set(own_esi_ids.values())
+            kept: list[WalletJournal] = []
+            for r in rows:
+                if r.ref_type not in INTERNAL_TRANSFER_TYPES:
+                    kept.append(r)
+                    continue
+                other = _counterparty(r, own_esi_ids.get(r.character_id))
+                # 对方是本设备的其他角色 → 内部腾挪，剔除
+                # 对方是外人（或认不出来） → 真实收支，留下
+                if other is not None and other in self_ids:
+                    excluded_count += 1
+                    continue
+                kept.append(r)
+            rows = kept
 
     income = sum(r.amount for r in rows if r.amount > 0)
     expense = sum(r.amount for r in rows if r.amount < 0)
@@ -305,6 +351,7 @@ def journal_stats(
         "by_type": ranked,
         "count": len(rows),
         "excluded_types": sorted(INTERNAL_TRANSFER_TYPES) if exclude_transfers else [],
+        "excluded_count": excluded_count,
     }
 
 
