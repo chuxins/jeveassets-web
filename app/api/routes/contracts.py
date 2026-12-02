@@ -169,6 +169,21 @@ def list_contracts(
     for c in page_rows:
         item_value = values.get((c.character_id, c.contract_id))
         role = _role_of(c, esi_ids.get(c.character_id, 0))
+
+        # 「对方」= 相对于我 的对手方，不是创建人。
+        # 我是发布方时对手方是接单人；我是承接方时对手方才是发布人。
+        # 以前前端直接取 `issuer || acceptor`，自己发布的合同就显示成自己了。
+        if role == "issuer":
+            counterparty_id = c.acceptor_id
+        elif role == "acceptor":
+            counterparty_id = c.issuer_id
+        else:
+            # 认不出自己的角色（数据异常）→ 退回发布人，至少是个明确的名字
+            counterparty_id = c.issuer_id
+        counterparty = names.get(counterparty_id) if counterparty_id else None
+        # 自己发布还没人接单时，对手方确实是空的——交给前端显示 「—」
+        counterparty_missing = bool(counterparty_id) and counterparty is None
+
         # 盈亏方向：发布方拿到 price，承接方付出 price。
         # 物品价值拿不到（没抓明细 / 全是「要求对方提供」的物品）就不算，
         # 否则会把「没有交付物」误判成巨亏。
@@ -191,6 +206,9 @@ def list_contracts(
                 "volume": c.volume,
                 "issuer": names.get(c.issuer_id) if c.issuer_id else None,
                 "acceptor": names.get(c.acceptor_id) if c.acceptor_id else None,
+                # 相对于我的对手方（前端「对方」列用这个）
+                "counterparty": counterparty,
+                "counterparty_missing": counterparty_missing,
                 "for_corporation": c.for_corporation,
                 "date_issued": c.date_issued,
                 "date_expired": c.date_expired,

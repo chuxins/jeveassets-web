@@ -1343,7 +1343,13 @@ async function loadContracts() {
       <td class="num">${fmtNum(r.price)}</td>
       <td class="num">${valueCell}</td>
       <td class="num">${pnl}</td>
-      <td class="party">${escapeHtml(r.issuer || r.acceptor || "")}</td>
+      <td class="party" title="${r.issuer ? `发布人：${escapeHtml(r.issuer)}` : ""}${r.acceptor ? `　接单人：${escapeHtml(r.acceptor)}` : ""}">${
+        r.counterparty
+          ? escapeHtml(r.counterparty)
+          : r.counterparty_missing
+            ? `<span class="muted">未知</span>`
+            : `<span class="muted">—</span>`
+      }</td>
       <td class="mono">${when}</td>
       <td><button class="btn ghost tiny" data-items="${r.contract_id}">查看</button></td>`;
     tbody.appendChild(tr);

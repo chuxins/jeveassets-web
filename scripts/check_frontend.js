@@ -338,7 +338,9 @@ function fakeFetch(url) {
           price: 1.2e8,
           collateral: 0,
           issuer: "tester",
-          acceptor: null,
+          acceptor: "counterparty-name",
+          counterparty: "counterparty-name", // 我是承接方 → 对方是发布人
+          counterparty_missing: false,
           date_issued: "2026-12-01T10:00:00",
           date_expired: "2026-12-05T10:00:00",
           active: true,
@@ -582,6 +584,10 @@ async function runChecks() {
     const bodyHtml = body ? String(body.innerHTML || "") : "";
     const hasPnl = bodyHtml.includes("cc-win") && bodyHtml.includes("承接");
     checks.push(["合同盈亏", hasPnl, hasPnl ? "显示盈利 + 角色标记" : "缺盈亏列"]);
+    // 「对方」必须是 counterparty，不能是 issuer（否则自己发布的合同显示成自己）
+    const hasParty =
+      bodyHtml.includes("counterparty-name") && !bodyHtml.includes(">tester<");
+    checks.push(["合同对方列", hasParty, hasParty ? "显示对手方而非创建人" : "还在显示创建人"]);
   }
 
 // 标签列 + 列设置按钮
