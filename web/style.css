@@ -32,6 +32,67 @@ html, body {
 h1, h2, h3 { margin: 0; font-weight: 600; }
 
 /* ---------- 顶栏 ---------- */
+/* ---------- 侧边导航 ---------- */
+.side-nav {
+  position: fixed;
+  left: 0;
+  /* 顶栏是 sticky 占文档流，侧栏从它下面开始 */
+  top: var(--topbar-h, 58px);
+  bottom: 0;
+  width: 132px;
+  padding: 12px 8px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  background: #0d131b;
+  border-right: 1px solid var(--line);
+  overflow-y: auto;
+  z-index: 18;
+}
+.side-nav-group {
+  margin: 10px 0 4px;
+  padding-left: 8px;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #5a6b7d;
+}
+.side-nav-group:first-child { margin-top: 0; }
+.side-nav-item {
+  display: block;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border-left: 2px solid transparent;
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 13px;
+  transition: color 0.1s, background 0.1s, border-color 0.1s;
+}
+.side-nav-item:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
+/* 当前视口所在区域高亮 */
+.side-nav-item.active {
+  color: var(--accent);
+  border-left-color: var(--accent);
+  background: rgba(76, 194, 255, 0.08);
+}
+.side-nav-foot { margin-top: auto; padding-top: 10px; }
+.side-nav-foot .btn { width: 100%; }
+
+/* 有侧栏时正文右移；顶栏保持通栏 */
+body.has-side-nav #app { margin-left: 132px; }
+
+/* 锚点跳转不要被 sticky 顶栏和角色卡挡住 */
+#charCards, #cards, #trendPanel, #comparePanel,
+#skillPanel, #contractPanel, #walletPanel, #assetTable {
+  scroll-margin-top: calc(var(--topbar-h, 58px) + 20px);
+}
+
+/* 窄屏收起来：正文本来就挤，再切 132px 就没法看了 */
+@media (max-width: 1180px) {
+  .side-nav { display: none !important; }
+  body.has-side-nav #app { margin-left: 0; }
+}
+
 .topbar {
   display: flex;
   align-items: center;

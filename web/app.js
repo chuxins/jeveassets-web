@@ -186,6 +186,7 @@ async function boot() {
   renderOwnerSelect();
   renderHead();
   bindStickyLayout(); // 顶栏 / 角色卡的悬浮定位
+  bindSideNav(); // 侧边导航
   await refresh();
   if (!state.me.characters.length) {
     pushLog("warn", "还没有角色，点「更新数据」或先载入演示数据。");
@@ -1292,6 +1293,62 @@ function bindStickyLayout() {
     if (topbar) new ResizeObserver(syncStickyOffset).observe(topbar);
   }
   window.addEventListener("scroll", syncScrollState, { passive: true });
+}
+
+/** 侧边导航：显示、点击跳转、当前区域高亮。
+ *
+ * 高亮不用 IntersectionObserver：面板有的是 `hidden` 的，有的高度差异很大，
+ * 观察器要处理「刚显示出来」的边界情况。直接算「最后一个顶部越过参考线的
+ * 区域」更简单，也不会因为频繁 toggle 抖动。
+ */
+function bindSideNav() {
+  const nav = $("sideNav");
+  if (!nav) return;
+
+  nav.hidden = false;
+  document.body.classList.add("has-side-nav");
+
+  const items = [...nav.querySelectorAll(".side-nav-item")];
+  const targets = items
+    .map((a) => document.getElementById(a.dataset.target))
+    .filter(Boolean);
+
+  const onScroll = () => {
+    const topbarH =
+      parseFloat(
+        getComputedStyle(document.documentElement).getPropertyValue("--topbar-h")
+      ) || 58;
+    // 参考线放在顶栏 + 角色卡下方一点，这样「当前区域」和视觉上一致
+    const line = topbarH + 90;
+
+    let current = null;
+    for (const el of targets) {
+      if (el.hidden) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.top <= line && rect.bottom > line) current = el.id;
+      else if (rect.top <= line) current = el.id; // 已经滚过去的也算
+    }
+
+    for (const a of items) {
+      a.classList.toggle("active", a.dataset.target === current);
+    }
+  };
+
+  window.addEventListener("scroll", onScroll, { passive: true });
+  window.addEventListener("resize", onScroll);
+  onScroll();
+
+  // 面板是异步加载的（hidden 会变），加载完重算一次
+  setTimeout(onScroll, 800);
+
+  // 不用外层的 on() 辅助函数：它是 const 定义在文件靠后位置，
+  // boot() 早于它执行时会撞上 TDZ（自检里就崩在这）。直接绑更省事。
+  const btnTop = $("btnTop");
+  if (btnTop) {
+    btnTop.addEventListener("click", () =>
+      window.scrollTo({ top: 0, behavior: "smooth" })
+    );
+  }
 }
 
 // ---------- 跨角色对比 ----------

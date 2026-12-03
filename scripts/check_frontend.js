@@ -559,12 +559,17 @@ const sandbox = {
   document,
   window: {
     scrollY: 0,
+    // 一个事件可以有多个监听器（悬浮布局和侧栏导航都监听 scroll）——
+    // 只存一个的话后注册的会覆盖前一个，测试就看不出前一个还在不在
     addEventListener(type, handler) {
-      windowListeners[type] = handler;
+      (windowListeners[type] = windowListeners[type] || []).push(handler);
     },
-    removeEventListener(type) {
-      delete windowListeners[type];
+    removeEventListener(type, handler) {
+      const list = windowListeners[type];
+      if (!list) return;
+      windowListeners[type] = list.filter((h) => h !== handler);
     },
+    scrollTo() {},
   },
   location: { search: "", href: "http://localhost/", pathname: "/", hash: "" },
   history: { replaceState() {}, pushState() {} },
@@ -575,6 +580,14 @@ const sandbox = {
     addEventListener() {}
   },
   URLSearchParams,
+  // 侧边导航的高亮要读 --topbar-h
+  getComputedStyle() {
+    return {
+      getPropertyValue(key) {
+        return key === "--topbar-h" ? "58px" : "";
+      },
+    };
+  },
   setTimeout,
   clearTimeout,
   console: {
@@ -855,21 +868,28 @@ async function runChecks() {
       hasOffset ? `--topbar-h = ${offset}` : "没写入 --topbar-h，角色卡会和顶栏错位",
     ]);
 
-    // 模拟滚动
-    sandbox.window.scrollY = 120;
-    const onScroll = windowListeners["scroll"];
-    if (typeof onScroll === "function") {
-      onScroll();
+    // 模拟滚动：把所有 scroll 监听器都跑一遍（悬浮压缩 + 侧栏高亮各一个）
+    const handlers = windowListeners["scroll"] || [];
+    const fireScroll = (y) => {
+      sandbox.window.scrollY = y;
+      for (const h of handlers) h();
+    };
+
+    if (handlers.length) {
+      fireScroll(120);
       const scrolled = document.body.classList.contains("scrolled");
       checks.push([
         "滚动压缩角色卡",
         scrolled,
         scrolled ? "body.scrolled 已加" : "滚动后没加 scrolled，卡片不会压缩",
       ]);
+      checks.push([
+        "scroll 监听器数",
+        handlers.length >= 2,
+        `${handlers.length} 个（悬浮 + 侧栏）`,
+      ]);
 
-      // 滚回顶部应该摘掉
-      sandbox.window.scrollY = 0;
-      onScroll();
+      fireScroll(0);
       const cleared = !document.body.classList.contains("scrolled");
       checks.push([
         "滚回顶部还原",
@@ -878,6 +898,26 @@ async function runChecks() {
       ]);
     } else {
       checks.push(["滚动压缩角色卡", false, "scroll 监听没绑定"]);
+    }
+  }
+
+  // 侧边导航：登录后显示，且每个导航项都能找到对应区域
+  {
+    const nav = store.get("sideNav");
+    const shown = nav && nav.hidden === false;
+    checks.push(["侧边导航显示", shown, shown ? "已显示" : "还是 hidden"]);
+
+    if (nav) {
+      // 从整份 HTML 数导航项：stub 里的元素没有真正解析子节点，
+      // nav.querySelectorAll 恒为空，用 document 级选择器才反映实际 HTML
+      const items = document.querySelectorAll(".side-nav-item");
+      checks.push(["导航项数量", items.length === 8, `${items.length} 项`]);
+      const hasSideNavClass = document.body.classList.contains("has-side-nav");
+      checks.push([
+        "正文右移",
+        hasSideNavClass,
+        hasSideNavClass ? "body.has-side-nav 已加" : "正文没有让出侧栏宽度",
+      ]);
     }
   }
 

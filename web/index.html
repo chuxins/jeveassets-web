@@ -26,6 +26,23 @@
     </div>
   </header>
 
+  <!-- 侧边导航：区域多、页面长，靠它快速跳转 -->
+  <nav class="side-nav" id="sideNav" hidden>
+    <div class="side-nav-group">概览</div>
+    <a class="side-nav-item" href="#charCards" data-target="charCards">角色</a>
+    <a class="side-nav-item" href="#cards" data-target="cards">统计</a>
+    <a class="side-nav-item" href="#trendPanel" data-target="trendPanel">趋势</a>
+    <div class="side-nav-group">明细</div>
+    <a class="side-nav-item" href="#comparePanel" data-target="comparePanel">对比</a>
+    <a class="side-nav-item" href="#skillPanel" data-target="skillPanel">技能</a>
+    <a class="side-nav-item" href="#contractPanel" data-target="contractPanel">合同</a>
+    <a class="side-nav-item" href="#walletPanel" data-target="walletPanel">钱包</a>
+    <a class="side-nav-item" href="#assetTable" data-target="assetTable">资产</a>
+    <div class="side-nav-foot">
+      <button id="btnTop" class="btn ghost tiny" title="回到顶部">↑ 顶部</button>
+    </div>
+  </nav>
+
   <!-- 未登录：一行提示就够了，不再占一整块登录卡片 -->
   <div id="loginBar" class="login-bar" hidden>
     <span id="loginHint">未登录</span>
