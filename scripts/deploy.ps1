@@ -80,7 +80,58 @@ try {
     $subject = (git log -1 --format='%s').Trim()
     Step "本地版本 $sha  $subject"
 
-    # ---- 2. push 到 GitHub ----
+    # ---- 2. 测试门：坏代码不该进 GitHub，更不该上生产 ----
+    # 之前没有这道门，一次带着 2 个失败测试的提交照样推上去、照样部署了。
+    if (-not $SkipTests) {
+        $py = $null
+        foreach ($cand in @($env:JEVE_PYTHON, (Join-Path $repoRoot ".venv\Scripts\python.exe"))) {
+            if ($cand -and (Test-Path $cand)) { $py = $cand; break }
+        }
+        if (-not $py) {
+            $cmd = Get-Command python -ErrorAction SilentlyContinue
+            if ($cmd) { $py = $cmd.Source }
+        }
+
+        if (-not $py) {
+            Warn "找不到 python 解释器，跳过单元测试（用 -PythonPath 指定，或 -SkipTests 显式跳过）"
+        }
+        else {
+            Step "运行单元测试 ..."
+            $env:PYTHONPATH = $repoRoot
+            $env:PYTHONIOENCODING = 'UTF8'
+            $testOut = & $py -m unittest discover -s tests -t . 2>&1
+            $testCode = $LASTEXITCODE
+            $testOut | Where-Object { $_ -match 'Ran \d+ tests|^OK|^FAILED|ERROR:|FAIL:' } |
+                Select-Object -Last 6 | ForEach-Object { Write-Host "    $_" }
+            if ($testCode -ne 0) {
+                Fail "单元测试未通过，已中止（不会 push、不会部署）"
+                exit 1
+            }
+            Step "单元测试通过"
+        }
+
+        $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+        if ($nodeCmd) {
+            Step "运行前端自检 ..."
+            $feOut = & $nodeCmd.Source (Join-Path $repoRoot "scripts\check_frontend.js") 2>&1
+            $feCode = $LASTEXITCODE
+            $feOut | Where-Object { $_ -match '✗|X |自检通过|自检失败' } |
+                Select-Object -Last 4 | ForEach-Object { Write-Host "    $_" }
+            if ($feCode -ne 0) {
+                Fail "前端自检未通过，已中止"
+                exit 1
+            }
+            Step "前端自检通过"
+        }
+        else {
+            Warn "找不到 node，跳过前端自检"
+        }
+    }
+    else {
+        Warn "跳过测试（-SkipTests）"
+    }
+
+    # ---- 3. push 到 GitHub ----
     if (-not $SkipPush) {
         Step "推送到 GitHub ..."
         $env:GIT_TERMINAL_PROMPT = '0'
@@ -99,7 +150,7 @@ try {
         Step "跳过 push（-SkipPush）"
     }
 
-    # ---- 3. 打包 ----
+    # ---- 4. 打包 ----
     $tarball = Join-Path $env:TEMP 'jeve-web.tar.gz'
     if (Test-Path $tarball) { Remove-Item $tarball -Force }
     git archive --format=tar.gz -o $tarball HEAD
@@ -112,7 +163,7 @@ try {
 
     Step "打包完成 $size KB（$sha）"
 
-    # ---- 4. 上传 ----
+    # ---- 5. 上传 ----
     $sshOpts = @('-i', $KeyPath, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20')
     Step "上传到服务器 ..."
     $scpOut = & scp @sshOpts $tarball "$($Server):/tmp/jeve-web.tar.gz" 2>&1
@@ -123,7 +174,7 @@ try {
     }
     Step "上传完成"
 
-    # ---- 5. 服务器部署 ----
+    # ---- 6. 服务器部署 ----
     Step "服务器执行 deploy.sh ..."
     $remote = "bash /srv/jeve-web/deploy.sh /tmp/jeve-web.tar.gz $sha"
     $sshOut = & ssh @sshOpts $Server $remote 2>&1
@@ -136,7 +187,7 @@ try {
         exit 1
     }
 
-    # ---- 6. 外网确认 ----
+    # ---- 7. 外网确认 ----
     Start-Sleep -Seconds 2
     try {
         $r = Invoke-WebRequest 'https://eve-toolsbot.com/healthz' -UseBasicParsing -TimeoutSec 10
