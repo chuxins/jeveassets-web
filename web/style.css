@@ -40,9 +40,11 @@ h1, h2, h3 { margin: 0; font-weight: 600; }
   padding: 10px 18px;
   background: linear-gradient(180deg, #131b26, #10161f);
   border-bottom: 1px solid var(--line);
+  /* 悬浮顶栏。backdrop-filter 让下面的行文透一点，滚动时层次更清楚 */
   position: sticky;
   top: 0;
   z-index: 20;
+  backdrop-filter: blur(6px);
 }
 .brand { display: flex; align-items: center; gap: 12px; }
 .logo {
@@ -355,7 +357,36 @@ tr.expanded-child td { background: rgba(255, 255, 255, 0.015); }
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
   gap: 10px;
-  margin: 4px 0 14px;
+  /* 悬浮：滚动时钉在顶栏下面。top 由 JS 写入 --topbar-h 实测值，
+     这里给个兜底数字，避免首帧跳动。 */
+  position: sticky;
+  top: var(--topbar-h, 58px);
+  z-index: 15;
+  /* 背景必须不透明，否则下面滚过去的内容会从卡片缝里透出来 */
+  background: var(--bg);
+  padding: 8px 18px 10px;
+  margin: 0 0 10px;
+  /* 下边界收口：没有边框的话和正文糊在一起 */
+  box-shadow: 0 8px 14px -10px rgba(0, 0, 0, 0.95);
+  transition: padding 0.12s ease, gap 0.12s ease;
+}
+
+/* 滚动后压缩：只留名字 + 净值 + 状态点，省出垂直空间。
+   两张卡的总高度从 ~110px 降到 ~52px，正文能多看到三四行。 */
+body.scrolled .char-cards {
+  padding: 6px 18px 7px;
+  gap: 8px;
+}
+body.scrolled .char-card {
+  padding: 6px 10px;
+}
+body.scrolled .char-card .cc-split,
+body.scrolled .char-card footer {
+  display: none;
+}
+body.scrolled .char-card .cc-net {
+  font-size: 14px;
+  margin-top: 2px;
 }
 .char-card {
   position: relative;

@@ -185,6 +185,7 @@ async function boot() {
   await loadFacets();
   renderOwnerSelect();
   renderHead();
+  bindStickyLayout(); // 顶栏 / 角色卡的悬浮定位
   await refresh();
   if (!state.me.characters.length) {
     pushLog("warn", "还没有角色，点「更新数据」或先载入演示数据。");
@@ -1260,6 +1261,37 @@ async function deleteCharacter(characterId, name) {
   } catch (err) {
     pushLog("error", `删除失败：${err.message || err}`);
   }
+}
+
+/** 让角色卡的 sticky 位置跟着顶栏实际高度走。
+ *
+ * 写死像素值在字体加载完、窗口缩放、或者品牌副标题换行时会错位，
+ * 表现为卡片和顶栏之间露出一条缝、滚动的字从缝里穿过去。
+ */
+function syncStickyOffset() {
+  const topbar = document.querySelector(".topbar");
+  if (!topbar) return;
+  const h = Math.round(topbar.getBoundingClientRect().height);
+  if (h > 0) {
+    document.documentElement.style.setProperty("--topbar-h", `${h}px`);
+  }
+}
+
+/** 滚动到一定程度就把角色卡压扁，省垂直空间。 */
+function syncScrollState() {
+  document.body.classList.toggle("scrolled", window.scrollY > 40);
+}
+
+function bindStickyLayout() {
+  syncStickyOffset();
+  syncScrollState();
+  window.addEventListener("resize", syncStickyOffset);
+  // 顶栏里的角色下拉会变宽（角色多时），高度也可能变，观察更可靠
+  if (typeof ResizeObserver !== "undefined") {
+    const topbar = document.querySelector(".topbar");
+    if (topbar) new ResizeObserver(syncStickyOffset).observe(topbar);
+  }
+  window.addEventListener("scroll", syncScrollState, { passive: true });
 }
 
 // ---------- 跨角色对比 ----------

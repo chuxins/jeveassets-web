@@ -90,11 +90,24 @@ function makeEl(id) {
     style: {},
     dataset: { dim: "category", cid: "", del: "", name: "" },
     classList: {
-      add() {},
-      remove() {},
-      toggle() {},
-      contains() {
-        return false;
+      _set: new Set(),
+      add(c) {
+        this._set.add(c);
+      },
+      remove(c) {
+        this._set.delete(c);
+      },
+      toggle(c, force) {
+        if (force === undefined) {
+          this._set.has(c) ? this._set.delete(c) : this._set.add(c);
+        } else if (force) {
+          this._set.add(c);
+        } else {
+          this._set.delete(c);
+        }
+      },
+      contains(c) {
+        return this._set.has(c);
       },
     },
     addEventListener(type, handler) {
@@ -127,6 +140,10 @@ function makeEl(id) {
     },
     focus() {},
     click() {},
+    // 布局测量：sticky 偏移要靠它算顶栏高度
+    getBoundingClientRect() {
+      return { width: 1200, height: 58, top: 0, left: 0, right: 1200, bottom: 58, x: 0, y: 0 };
+    },
   };
   // innerHTML 赋值要像真实 DOM 一样清空已有子节点，否则重复渲染会累积
   Object.defineProperty(el, "innerHTML", {
@@ -166,6 +183,22 @@ const document = {
   querySelectorAll(selector) {
     // 页面级选择器：从整份 HTML 里数
     return matchElements(html, selector);
+  },
+  querySelector(selector) {
+    const list = matchElements(html, selector);
+    return list.length ? list[0] : null;
+  },
+  // sticky 定位会往 documentElement 上写 CSS 变量
+  documentElement: {
+    style: {
+      props: {},
+      setProperty(k, v) {
+        this.props[k] = v;
+      },
+      removeProperty(k) {
+        delete this.props[k];
+      },
+    },
   },
   createElement(tag) {
     return makeEl(`new-${tag}`);
@@ -520,9 +553,19 @@ function fakeFetch(url) {
   });
 }
 
+const windowListeners = {};
+
 const sandbox = {
   document,
-  window: {},
+  window: {
+    scrollY: 0,
+    addEventListener(type, handler) {
+      windowListeners[type] = handler;
+    },
+    removeEventListener(type) {
+      delete windowListeners[type];
+    },
+  },
   location: { search: "", href: "http://localhost/", pathname: "/", hash: "" },
   history: { replaceState() {}, pushState() {} },
   fetch: fakeFetch,
@@ -799,6 +842,42 @@ async function runChecks() {
       ]);
     } else {
       checks.push(["技能跟随角色", false, "角色卡没绑定点击"]);
+    }
+  }
+
+// 悬浮：顶栏高度写进 --topbar-h，滚动后 body 带 scrolled class
+  {
+    const offset = document.documentElement.style.props["--topbar-h"];
+    const hasOffset = typeof offset === "string" && offset.endsWith("px");
+    checks.push([
+      "悬浮偏移变量",
+      hasOffset,
+      hasOffset ? `--topbar-h = ${offset}` : "没写入 --topbar-h，角色卡会和顶栏错位",
+    ]);
+
+    // 模拟滚动
+    sandbox.window.scrollY = 120;
+    const onScroll = windowListeners["scroll"];
+    if (typeof onScroll === "function") {
+      onScroll();
+      const scrolled = document.body.classList.contains("scrolled");
+      checks.push([
+        "滚动压缩角色卡",
+        scrolled,
+        scrolled ? "body.scrolled 已加" : "滚动后没加 scrolled，卡片不会压缩",
+      ]);
+
+      // 滚回顶部应该摘掉
+      sandbox.window.scrollY = 0;
+      onScroll();
+      const cleared = !document.body.classList.contains("scrolled");
+      checks.push([
+        "滚回顶部还原",
+        cleared,
+        cleared ? "class 已移除" : "回顶部后 scrolled 还在",
+      ]);
+    } else {
+      checks.push(["滚动压缩角色卡", false, "scroll 监听没绑定"]);
     }
   }
 
