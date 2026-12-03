@@ -368,36 +368,53 @@ function sortKeyOf(key) {
 /** 折叠状态：item_id → 已插入的子行元素数组 */
 const expandedRoots = new Map();
 
+/** 单元格格式化：按列 key 查表，避免一长串 if/else。
+ *
+ * 没有条目的列走默认：`String(value)`。加新列只要在这里加一行，
+ * 不用去改渲染逻辑；以前加一个带格式的列要往 if 链里插一段。
+ */
+const CELL_FORMATTERS = {
+  volume_total: fmtNum,
+  unit_price: fmtNum,
+  value: fmtNum,
+  quantity: fmtInt,
+  security: fmtSec,
+  // 缩进深度是整数，但 0 也要显示成 "0"（不能像别的数字列那样留空）
+  depth: (v) => String(v ?? 0),
+};
+
+/** 算出一个单元格该显示什么文本。 */
+function cellText(col, showKey, value) {
+  if (value === null || value === undefined) return "";
+  // 显示列存英文标识、展示走 *_label（比如 category → category_label），原样输出
+  if (showKey !== col.key) return String(value);
+  const fmt = CELL_FORMATTERS[col.key];
+  return fmt ? fmt(value) : String(value);
+}
+
 function renderRow(row) {
   const tr = document.createElement("tr");
   if (row.depth > 0) tr.classList.add("child");
   for (const col of state.visibleColumns || state.columns) {
     const td = document.createElement("td");
-    // 显示列：品类/位置/价格来源这类值列存英文，展示走 *_label
-    const showKey = col.display && row[col.display] !== undefined && row[col.display] !== "" ? col.display : col.key;
+    const showKey =
+      col.display && row[col.display] !== undefined && row[col.display] !== ""
+        ? col.display
+        : col.key;
     const value = row[showKey];
+
     if (NUM_KEYS.has(col.key)) td.classList.add("num");
     if (col.key === "name") td.classList.add("name");
     if (col.key === "value") td.classList.add("value");
+
     if (col.key === "tags") {
       // 标签是本地可编辑数据，单独渲染成可点的胶囊
       renderTagCell(td, row);
       tr.appendChild(td);
       continue;
     }
-    if (showKey !== col.key) {
-      td.textContent = value === null || value === undefined ? "" : String(value);
-    } else if (col.key === "volume_total" || col.key === "unit_price" || col.key === "value") {
-      td.textContent = fmtNum(value);
-    } else if (col.key === "quantity") {
-      td.textContent = fmtInt(value);
-    } else if (col.key === "security") {
-      td.textContent = fmtSec(value);
-    } else if (col.key === "depth") {
-      td.textContent = String(value ?? 0);
-    } else {
-      td.textContent = value === null || value === undefined ? "" : String(value);
-    }
+
+    td.textContent = cellText(col, showKey, value);
     td.title = td.textContent;
     tr.appendChild(td);
   }
