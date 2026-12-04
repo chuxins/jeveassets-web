@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import current_user, user_characters
 from app.db import get_db
-from app.models import User
+from app.models import User, UpdateJob
 from app.schemas import JobOut, UpdateRequest
 from app.services import jobs
 from app.services.esi import tasks as task_defs
@@ -50,13 +50,27 @@ def trigger_update(
     # 不带 character_id = 更新所有角色。一个作业内按顺序跑完，
     # 复用同一条连接、也避免多个作业同时打 ESI 错误配额。
     character_ids = [c.id for c in characters]
-    handle = jobs.create_job(db, character_ids or None, wanted)
+    handle = jobs.create_job(db, character_ids or None, wanted, user_id=user.id,
+                             device_id=getattr(user, "_device_id", None), force=payload.force)
     jobs.start_job(handle.id, character_ids or None, payload.force)
     return JobOut(**handle.to_dict())
 
 
+def _visible_job(db: Session, user: User, job_id: str) -> UpdateJob:
+    row = db.get(UpdateJob, job_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="作业不存在")
+    if row.user_id != user.id or row.device_id != getattr(user, "_device_id", None):
+        raise HTTPException(status_code=403, detail="作业不属于当前设备")
+    ids = set(jobs._row_ids(row))
+    if not ids.issubset({c.id for c in user_characters(db, user)}):
+        raise HTTPException(status_code=403, detail="作业角色不属于当前设备")
+    return row
+
+
 @router.get("/update/{job_id}", response_model=JobOut)
-def job_status(job_id: str, db: Session = Depends(get_db)) -> JobOut:
+def job_status(job_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> JobOut:
+    _visible_job(db, user, job_id)
     data = jobs.job_from_db(db, job_id)
     if data is None:
         raise HTTPException(status_code=404, detail="作业不存在")
@@ -64,7 +78,8 @@ def job_status(job_id: str, db: Session = Depends(get_db)) -> JobOut:
 
 
 @router.get("/update/{job_id}/events")
-def job_events(job_id: str) -> StreamingResponse:
+def job_events(job_id: str, user: User = Depends(current_user), db: Session = Depends(get_db)) -> StreamingResponse:
+    _visible_job(db, user, job_id)
     return StreamingResponse(
         iter(jobs.sse_events(job_id)),
         media_type="text/event-stream",

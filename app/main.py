@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from app.core.config import settings
 from app.db import init_db
 from app.services.filter import FilterError
+from app.services.jobs import JobQueueFull
 
 logging.basicConfig(
     level=logging.INFO,
@@ -59,6 +60,11 @@ async def no_cache_frontend(request: Request, call_next):
     if path == "/" or path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-cache, must-revalidate"
     return response
+
+
+@app.exception_handler(JobQueueFull)
+def _queue_full(_: Request, exc: JobQueueFull) -> JSONResponse:
+    return JSONResponse(status_code=429, content={"detail": str(exc)})
 
 
 @app.exception_handler(FilterError)

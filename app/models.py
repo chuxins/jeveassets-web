@@ -191,6 +191,10 @@ class UpdateJob(Base):
     character_id: Mapped[int | None] = mapped_column(
         ForeignKey("characters.id", ondelete="CASCADE"), nullable=True
     )
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
+    device_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    character_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    force: Mapped[bool] = mapped_column(Boolean, default=False)
     tasks_json: Mapped[str] = mapped_column(Text, default="[]")
     status: Mapped[str] = mapped_column(String(16), default="queued")
     log_json: Mapped[str] = mapped_column(Text, default="[]")

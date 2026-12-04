@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import current_user, resolve_character_scope
 from app.db import get_db
 from app.models import User
-from app.schemas import AssetRow, Envelope, FacetOut, Meta, SummaryRow
+from app.schemas import AssetPatch, BulkTags, AssetRow, Envelope, FacetOut, Meta, SummaryRow
 from app.services import assets_query, valuation
 
 router = APIRouter(prefix="/api", tags=["assets"])
@@ -58,9 +58,11 @@ def _parse_filter(raw: str | None) -> dict[str, Any] | None:
     """URL 里的 filter 是 JSON 树；解析失败直接 400，不吞掉错误。"""
     if not raw:
         return None
+    if len(raw) > 32000:
+        raise HTTPException(status_code=400, detail="filter 内容过长")
     try:
         tree = json.loads(raw)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise HTTPException(status_code=400, detail=f"filter 不是合法 JSON: {exc}") from exc
     if not isinstance(tree, dict):
         raise HTTPException(status_code=400, detail="filter 必须是对象")
@@ -112,7 +114,7 @@ def list_assets(
 @router.patch("/assets/{asset_id}")
 def update_asset(
     asset_id: int,
-    payload: dict[str, Any],
+    payload: AssetPatch,
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -121,44 +123,19 @@ def update_asset(
     用数据库主键定位——`item_id` 在不同角色之间会重复，光靠它对不上唯一一行。
     只允许改这两列：其余字段要么来自 ESI（改了会被覆盖），要么是计算出来的。
     """
-    from app.models import Asset, Character
+    from app.models import Asset
 
     asset = db.get(Asset, asset_id)
     if asset is None:
         raise HTTPException(status_code=404, detail="资产不存在")
-    owner = db.get(Character, asset.character_id)
-    if owner is None or owner.user_id != user.id:
-        raise HTTPException(status_code=403, detail="资产不属于当前用户")
-
-    changed: dict[str, Any] = {}
-    if "tags" in payload:
-        raw = payload["tags"]
-        if raw is None:
-            asset.tags = None
-        else:
-            # 统一成「逗号分隔、去空白、去空项、去重、保序」
-            parts: list[str] = []
-            for item in str(raw).replace("，", ",").split(","):
-                tag = item.strip()
-                if tag and tag not in parts:
-                    parts.append(tag)
-            if any(len(t) > 32 for t in parts):
-                raise HTTPException(status_code=400, detail="单个标签最长 32 字")
-            if len(parts) > 20:
-                raise HTTPException(status_code=400, detail="最多 20 个标签")
-            asset.tags = ",".join(parts) if parts else None
-        changed["tags"] = asset.tags
-
-    if "name_custom" in payload:
-        raw = payload["name_custom"]
-        name = None if raw is None else str(raw).strip()
-        if name and len(name) > 120:
-            raise HTTPException(status_code=400, detail="自定义名最长 120 字")
-        asset.name_custom = name or None
-        changed["name_custom"] = asset.name_custom
-
+    resolve_character_scope(db, user, asset.character_id)
+    changed = payload.model_dump(exclude_unset=True)
     if not changed:
         raise HTTPException(status_code=400, detail="没有可更新的字段（tags / name_custom）")
+    for field, value in changed.items():
+        if field == "name_custom":
+            value = value.strip() or None if value is not None else None
+        setattr(asset, field, value)
 
     db.commit()
     return {
@@ -173,7 +150,7 @@ def update_asset(
 
 @router.post("/assets/tags")
 def bulk_tag(
-    payload: dict[str, Any],
+    payload: BulkTags,
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -184,23 +161,11 @@ def bulk_tag(
     """
     from sqlalchemy import select
 
-    from app.models import Asset, Character
+    from app.models import Asset
 
-    ids = payload.get("asset_ids") or []
-    if not isinstance(ids, list) or not ids:
-        raise HTTPException(status_code=400, detail="asset_ids 不能为空")
-    ids = [int(x) for x in ids][:500]
-
-    tags_raw = payload.get("tags") or ""
-    parts: list[str] = []
-    for item in str(tags_raw).replace("，", ",").split(","):
-        tag = item.strip()
-        if tag and tag not in parts:
-            parts.append(tag)
-    if not parts:
-        raise HTTPException(status_code=400, detail="tags 不能为空")
-
-    mode = str(payload.get("mode") or "add")
+    ids = payload.asset_ids
+    parts = payload.tags.split(",")
+    mode = payload.mode
     # 只允许操作本设备能看到的角色——看不见的东西也不该能改
     from app.api.deps import user_characters
 

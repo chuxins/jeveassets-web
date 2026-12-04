@@ -24,7 +24,7 @@ from app.db import SessionLocal, utcnow
 from app.models import Character, GlobalTaskState, TaskState, UpdateJob
 from app.services.esi.budget import budget
 from app.services.esi.tasks import CHARACTER_CHAIN, GLOBAL_TASKS
-from app.services.jobs import create_job, start_job
+from app.services.jobs import create_job, start_job, resume_pending
 
 log = logging.getLogger(__name__)
 
@@ -79,6 +79,7 @@ class Scheduler:
 
     # ---- 一次扫描 ----
     def tick(self) -> list[str]:
+        resume_pending(self._factory, startup=False)
         self.ticks += 1
         self.last_tick = utcnow()
         db: Session = self._factory()
@@ -92,6 +93,8 @@ class Scheduler:
                 handle = create_job(db, None, global_tasks, origin="scheduler")
                 start_job(handle.id, None, force=False, session_factory=self._factory)
                 started.append(f"{handle.id}:{'+'.join(global_tasks)}")
+                self.last_started = started
+                return started
 
             # 角色按轮转顺序扫，从一个游标开始绕一圈，而不是永远从 id 最小的开始
             characters = list(

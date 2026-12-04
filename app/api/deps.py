@@ -140,9 +140,12 @@ def _resolve(
     if session.revoked_at is not None:
         return None, session, "revoked"
 
+    if utcnow() - session.created_at >= timedelta(seconds=settings.session_max_age):
+        return None, session, "expired"
+
     # 设备绑定：cookie 被搬到别的设备时 device cookie 不匹配，直接判无效
     known = read_device(raw_device)
-    if known and known != session.device_id:
+    if not known or known != session.device_id:
         return None, session, "device_mismatch"
 
     user = db.get(User, session.user_id)
@@ -165,6 +168,7 @@ def _resolve(
 # 拒绝原因 → 给用户看的一句话
 REJECT_DETAIL = {
     "no_session": "未登录或会话已失效",
+    "expired": "会话已过期，请重新登录",
     "revoked": "账号已在其他设备登录，此设备已下线",
     "device_mismatch": "会话与本设备不匹配，请重新登录",
     "no_user": "账号不存在",
@@ -247,8 +251,6 @@ def resolve_character_scope(
 ) -> list[Character]:
     """返回本次查询可见的角色集合；越权直接 403。"""
     owned = user_characters(db, user)
-    if not owned:
-        return []
     owned_ids = {c.id for c in owned}
     if character_id is None:
         return owned

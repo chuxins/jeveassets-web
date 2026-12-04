@@ -24,11 +24,12 @@ def price_status(_: User = Depends(current_user), db: Session = Depends(get_db))
 @router.post("/prices/refresh")
 def price_refresh_now(
     force: bool = Query(default=False, description="忽略 TTL，立刻重抓"),
-    _: User = Depends(current_user),
+    user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """建一个只含 prices 的作业；真正的抓取在后台线程里跑，进度走 SSE。"""
-    handle = jobs.create_job(db, None, ["prices"], origin="manual")
+    handle = jobs.create_job(db, None, ["prices"], origin="manual", user_id=user.id,
+                             device_id=getattr(user, "_device_id", None), force=force)
     jobs.start_job(handle.id, None, force=force)
     return {"data": {"job_id": handle.id, "status": handle.status}}
 

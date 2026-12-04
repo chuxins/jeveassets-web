@@ -18,7 +18,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Iterator
 
-from sqlalchemy import select
+from concurrent.futures import ThreadPoolExecutor
+
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.db import SessionLocal, utcnow
@@ -92,6 +94,25 @@ class JobHandle:
 
 
 REGISTRY: dict[str, JobHandle] = {}
+# Single consumer: all manual, login and scheduler jobs share the same bound.
+EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="esi-job")
+QUEUE_LIMIT = 32
+QUEUE_LOCK = threading.RLock()
+SUBMITTED: set[str] = set()
+
+
+class JobQueueFull(ValueError):
+    pass
+
+
+def _row_ids(row: UpdateJob) -> list[int]:
+    return as_ids(json.loads(row.character_ids_json or "[]")) or as_ids(row.character_id)
+
+
+def _handle_from_row(row: UpdateJob) -> JobHandle:
+    return JobHandle(id=row.id, status=row.status, tasks=json.loads(row.tasks_json or "[]"),
+                     character_ids=_row_ids(row), log=json.loads(row.log_json or "[]"),
+                     created_at=row.created_at, finished_at=row.finished_at, origin=row.origin or "manual")
 
 
 def as_ids(value: int | list[int] | None) -> list[int]:
@@ -108,31 +129,35 @@ def create_job(
     character_id: int | list[int] | None,
     tasks: list[str],
     origin: str = "manual",
+    *,
+    user_id: int | None = None,
+    device_id: str | None = None,
+    force: bool = False,
 ) -> JobHandle:
-    ids = as_ids(character_id)
-    job_id = uuid.uuid4().hex[:16]
-    handle = JobHandle(id=job_id, tasks=tasks, character_ids=ids, origin=origin)
-    if not ids:
-        scope = "全局"
-    elif len(ids) == 1:
-        scope = f"角色 {ids[0]}"
-    else:
-        scope = f"{len(ids)} 个角色"
-    handle.append({"level": "info", "message": f"作业已创建（{scope}）：{', '.join(tasks)}"})
-    REGISTRY[job_id] = handle
-
-    db.add(
-        UpdateJob(
-            id=job_id,
-            # 库里只记第一个，用来回答「这作业是谁的」；完整列表在 REGISTRY/日志里
-            character_id=ids[0] if ids else None,
-            tasks_json=json.dumps(tasks),
-            status="queued",
-            origin=origin,
-        )
-    )
-    db.commit()
-    return handle
+    ids = list(dict.fromkeys(as_ids(character_id)))
+    if ids and user_id is None:
+        owner = db.get(Character, ids[0])
+        if owner:
+            user_id, device_id = owner.user_id, owner.device_id
+    with QUEUE_LOCK:
+        active = list(db.scalars(select(UpdateJob).where(UpdateJob.status.in_(("queued", "running")))))
+        for row in active:
+            if (row.user_id == user_id and row.device_id == device_id
+                    and set(_row_ids(row)) == set(ids)
+                    and json.loads(row.tasks_json or "[]") == tasks and row.force == force):
+                return REGISTRY.setdefault(row.id, _handle_from_row(row))
+        if len(active) >= QUEUE_LIMIT:
+            raise JobQueueFull("更新队列已满，请稍后重试")
+        job_id = uuid.uuid4().hex[:16]
+        handle = JobHandle(id=job_id, tasks=tasks, character_ids=ids, origin=origin)
+        handle.append({"level": "info", "message": f"作业已创建：{', '.join(tasks)}"})
+        db.add(UpdateJob(id=job_id, character_id=ids[0] if ids else None,
+                         character_ids_json=json.dumps(ids), user_id=user_id, device_id=device_id,
+                         force=force, tasks_json=json.dumps(tasks), status="queued", origin=origin,
+                         log_json=json.dumps(handle.log, ensure_ascii=False)))
+        db.commit()
+        REGISTRY[job_id] = handle
+        return handle
 
 
 def start_job(
@@ -141,13 +166,44 @@ def start_job(
     force: bool,
     session_factory: sessionmaker = SessionLocal,
 ) -> None:
-    thread = threading.Thread(
-        target=_run,
-        args=(job_id, as_ids(character_id), force, session_factory),
-        daemon=True,
-        name=f"esi-job-{job_id}",
-    )
-    thread.start()
+    # Persist execution options at creation time; recovery always reads the DB.
+    with QUEUE_LOCK:
+        if job_id in SUBMITTED:
+            return
+        if len(SUBMITTED) >= QUEUE_LIMIT:
+            return  # remains durably queued; the scheduler retries submission
+        SUBMITTED.add(job_id)
+        try:
+            EXECUTOR.submit(_execute_queued, job_id, session_factory)
+        except Exception:
+            SUBMITTED.discard(job_id)
+            raise
+
+
+def _execute_queued(job_id: str, session_factory: sessionmaker) -> None:
+    try:
+        with session_factory() as db:
+            row = db.get(UpdateJob, job_id)
+            if row is None or row.status != "queued":
+                return
+            ids, force = _row_ids(row), row.force
+            REGISTRY[job_id] = _handle_from_row(row)
+        _run(job_id, ids, force, session_factory)
+    finally:
+        with QUEUE_LOCK:
+            SUBMITTED.discard(job_id)
+
+
+def _heartbeat(job_id: str, stop: threading.Event, session_factory: sessionmaker) -> None:
+    while not stop.wait(30):
+        try:
+            with session_factory() as db:
+                db.execute(update(UpdateJob).where(UpdateJob.id == job_id,
+                           UpdateJob.status == "running", UpdateJob.locked_by == WORKER_ID)
+                           .values(heartbeat_at=utcnow()))
+                db.commit()
+        except Exception:
+            log.exception("作业心跳写入失败 %s", job_id)
 
 
 def _progress_writer(handle: JobHandle) -> Any:
@@ -163,8 +219,17 @@ def _run(job_id: str, character_ids: list[int] | int | None, force: bool, sessio
         return
     # 容错：调用方可能直接传单个 id（测试里就是这么用的）
     handle.character_ids = as_ids(character_ids) or handle.character_ids
-    handle.status = "running"
     db: Session = session_factory()
+    claimed = db.execute(update(UpdateJob).where(UpdateJob.id == job_id, UpdateJob.status == "queued")
+                         .values(status="running", locked_by=WORKER_ID, heartbeat_at=utcnow())).rowcount
+    db.commit()
+    if not claimed:
+        db.close()
+        return
+    handle.status = "running"
+    stop_heartbeat = threading.Event()
+    heartbeat = threading.Thread(target=_heartbeat, args=(job_id, stop_heartbeat, session_factory), daemon=True)
+    heartbeat.start()
     try:
         _persist_status(db, handle, "running")
         progress = _progress_writer(handle)
@@ -215,6 +280,8 @@ def _run(job_id: str, character_ids: list[int] | int | None, force: bool, sessio
         handle.status = "error"
         handle.append({"level": "error", "message": f"作业异常：{exc}"})
     finally:
+        stop_heartbeat.set()
+        heartbeat.join(timeout=2)
         handle.finished_at = utcnow()
         handle.append({"level": "info", "message": "作业结束"})
         try:
@@ -238,51 +305,34 @@ def _persist_status(db: Session, handle: JobHandle, status: str) -> None:
     db.commit()
 
 
-def resume_pending(session_factory: sessionmaker = SessionLocal) -> dict[str, int]:
-    """进程启动时收拾上次的残局：心跳过期的 running 判死，排队中的重新起。
-
-    这不是精确的「至少一次」投递——足够让崩溃后不用人工点按钮。
-    """
-    db: Session = session_factory()
+def resume_pending(session_factory: sessionmaker = SessionLocal, *, startup: bool = True) -> dict[str, int]:
+    """Recover abandoned jobs and submit durably queued work (single-process service)."""
     stats = {"interrupted": 0, "resumed": 0}
-    try:
+    with QUEUE_LOCK, session_factory() as db:
         cutoff = utcnow() - STALE_HEARTBEAT
-        stale = db.scalars(
-            select(UpdateJob).where(
-                UpdateJob.status == "running",
-                (UpdateJob.heartbeat_at.is_(None)) | (UpdateJob.heartbeat_at < cutoff),
-            )
-        ).all()
-        for row in stale:
-            row.status = "error"
+        running = list(db.scalars(select(UpdateJob).where(UpdateJob.status == "running")))
+        for row in running:
+            expired = row.heartbeat_at is None or row.heartbeat_at < cutoff
+            foreign = startup and row.locked_by != WORKER_ID
+            # Our submitted jobs include the currently executing task. Never reclaim it.
+            if row.id in SUBMITTED or not (expired or foreign):
+                continue
+            row.status = "queued"
             row.locked_by = None
-            row.finished_at = utcnow()
+            row.finished_at = None
             logs = json.loads(row.log_json or "[]")
-            logs.append(
-                {
-                    "level": "error",
-                    "message": "上次进程中断，作业未完成",
-                    "at": utcnow().isoformat(timespec="seconds"),
-                }
-            )
+            logs.append({"level": "warn", "message": "原执行进程已中断，重新排队执行", "at": utcnow().isoformat()})
             row.log_json = json.dumps(logs, ensure_ascii=False)
             stats["interrupted"] += 1
-
-        queued = db.scalars(select(UpdateJob).where(UpdateJob.status == "queued")).all()
-        for row in queued:
-            stats["resumed"] += 1
         db.commit()
-
+        queued = list(db.scalars(select(UpdateJob).where(UpdateJob.status == "queued").order_by(UpdateJob.created_at)))
         for row in queued:
-            tasks = json.loads(row.tasks_json or "[]")
-            handle = JobHandle(id=row.id, tasks=tasks, origin=row.origin or "scheduler")
-            handle.log = json.loads(row.log_json or "[]")
-            handle.append({"level": "info", "message": "重启后续跑排队的作业"})
-            REGISTRY[row.id] = handle
-            start_job(row.id, row.character_id, force=False, session_factory=session_factory)
-        return stats
-    finally:
-        db.close()
+            if row.id in SUBMITTED or len(SUBMITTED) >= QUEUE_LIMIT:
+                continue
+            REGISTRY[row.id] = _handle_from_row(row)
+            start_job(row.id, _row_ids(row), row.force, session_factory=session_factory)
+            stats["resumed"] += 1
+    return stats
 
 
 def get_job(job_id: str) -> JobHandle | None:
@@ -297,6 +347,7 @@ def job_from_db(db: Session, job_id: str) -> dict[str, Any] | None:
         "id": row.id,
         "status": row.status,
         "tasks": json.loads(row.tasks_json or "[]"),
+        "character_ids": _row_ids(row),
         "log": json.loads(row.log_json or "[]"),
         "origin": row.origin or "manual",
         "created_at": row.created_at.isoformat() if row.created_at else None,

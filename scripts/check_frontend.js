@@ -921,6 +921,28 @@ async function runChecks() {
     }
   }
 
+  // Hold the first asset response, change the filter, then release it.
+  // The old response must be ignored and a fresh request must follow.
+  {
+    const originalFetch = sandbox.fetch;
+    let release;
+    let held = false;
+    sandbox.fetch = (url, options) => {
+      if (!held && String(url).includes("/api/assets?")) {
+        held = true;
+        return new Promise((resolve) => { release = () => resolve(originalFetch(url, options)); });
+      }
+      return originalFetch(url, options);
+    };
+    vm.runInContext('state.q = "before"; refresh()', sandbox);
+    await wait(20);
+    vm.runInContext('state.q = "latest"; refresh()', sandbox);
+    if (release) release();
+    await wait(100);
+    checks.push(["加载期间筛选保留最后一次请求", /q=latest/.test(lastAssetUrl()), lastAssetUrl()]);
+    sandbox.fetch = originalFetch;
+  }
+
   report(checks);
 }
 

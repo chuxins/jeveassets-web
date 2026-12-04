@@ -60,23 +60,59 @@ class Group:
     children: list["Leaf | Group"] = field(default_factory=list)
 
 
+MAX_FILTER_DEPTH = 12
+MAX_FILTER_NODES = 100
+MAX_FILTER_VALUES = 500
+
+
 def parse(node: dict[str, Any] | None) -> Leaf | Group | None:
-    if not node:
-        return None
-    op = str(node.get("op", "and")).lower()
-    if op in LOGIC_OPS:
-        children = [c for c in (parse(child) for child in node.get("children", [])) if c is not None]
-        if not children:
+    import math
+    count = 0
+
+    def visit(value, depth):
+        nonlocal count
+        count += 1
+        if depth > MAX_FILTER_DEPTH or count > MAX_FILTER_NODES:
+            raise FilterError("筛选树过深或节点过多")
+        if value is None:
             return None
-        return Group(op=op, children=children)
-    field_name = str(node.get("field", "")).lower()
-    if field_name not in FIELD_COLUMNS:
-        raise FilterError(f"不支持的字段: {field_name}")
-    value_type = FIELD_COLUMNS[field_name][1]
-    allowed = STRING_OPS if value_type == "string" else NUMBER_OPS
-    if op not in allowed:
-        raise FilterError(f"字段 {field_name} 不支持操作符 {op}")
-    return Leaf(field=field_name, op=op, value=node.get("value"))
+        if not isinstance(value, dict):
+            raise FilterError("筛选节点必须是对象")
+        if not value:
+            return None
+        op = str(value.get("op", "and")).lower()
+        if op in LOGIC_OPS:
+            children = value.get("children", [])
+            if not isinstance(children, list) or len(children) > MAX_FILTER_NODES:
+                raise FilterError("children 必须是有界数组")
+            if op == "not" and len(children) != 1:
+                raise FilterError("not 必须有一个子节点")
+            parsed = [n for c in children if (n := visit(c, depth + 1)) is not None]
+            return Group(op=op, children=parsed) if parsed else None
+        field_name = str(value.get("field", "")).lower()
+        if field_name not in FIELD_COLUMNS:
+            raise FilterError(f"不支持的字段: {field_name}")
+        kind = FIELD_COLUMNS[field_name][1]
+        if op not in (STRING_OPS if kind == "string" else NUMBER_OPS):
+            raise FilterError(f"字段 {field_name} 不支持操作符 {op}")
+        raw = value.get("value")
+        if op in ("in", "between"):
+            if not isinstance(raw, list) or len(raw) > MAX_FILTER_VALUES:
+                raise FilterError("集合值必须是有界数组")
+            if op == "between" and len(raw) != 2:
+                raise FilterError("between 必须包含两个数值")
+            values = raw
+        else:
+            values = [raw]
+        for item in values:
+            if kind == "number":
+                if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item):
+                    raise FilterError(f"字段 {field_name} 需要有限数值")
+            elif not isinstance(item, str) or len(item) > 2000:
+                raise FilterError(f"字段 {field_name} 需要长度不超过 2000 的字符串")
+        return Leaf(field=field_name, op=op, value=raw)
+
+    return visit(node, 0)
 
 
 # 双语字段：这些字段中文名和英文名都该能筛中。

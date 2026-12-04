@@ -175,6 +175,7 @@ def _columns(mode: str):
         Location.security,
         Asset.location_flag,
         Asset.location_type,
+        Asset.location_id,
         Asset.root_location_id,
         Asset.quantity,
         ItemType.volume,

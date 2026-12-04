@@ -55,6 +55,8 @@ function fmtSec(v) {
 }
 
 async function api(path, options = {}) {
+  const scope = state.loading && (!options.method || options.method === "GET")
+    ? refreshSignature() : null;
   const resp = await fetch(path, { credentials: "same-origin", ...options });
   if (resp.status === 401) {
     // 401 分两种：没登录，和「在别处登录被顶下线」。
@@ -90,7 +92,13 @@ async function api(path, options = {}) {
     }
     throw new Error(`${resp.status} ${detail}`);
   }
-  return resp.json();
+  const body = await resp.json();
+  if (scope !== null && scope !== refreshSignature()) {
+    const error = new Error("stale refresh");
+    error.staleRefresh = true;
+    throw error;
+  }
+  return body;
 }
 
 // ---------- 登录 ----------
@@ -687,8 +695,19 @@ async function loadAssets() {
   $("btnExport").href = "/api/exports/assets.csv?" + queryParams().toString();
 }
 
+function refreshSignature() {
+  return JSON.stringify([currentQuery(), state.characterId, state.page, state.pageSize,
+    state.trendDays, state.walletDays, state.excludeTransfers, state.contractFilter]);
+}
+
+let refreshPending = false;
+
 async function refresh() {
-  if (state.loading) return;
+  if (state.loading) {
+    refreshPending = true;
+    return;
+  }
+  refreshPending = false;
   state.loading = true;
   try {
     renderHead();
@@ -707,12 +726,14 @@ async function refresh() {
     if (failed) throw failed.reason;
     syncUrl();
   } catch (err) {
+    if (err.staleRefresh) return;
     const msg = String(err.message || err);
     pushLog("error", msg);
     // 别让失败静默：表格不动的时候用户得知道为什么
     $("pageInfo").textContent = `加载失败：${msg}`;
   } finally {
     state.loading = false;
+    if (refreshPending) await refresh();
   }
 }
 

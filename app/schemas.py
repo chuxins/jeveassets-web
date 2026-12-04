@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, TypeVar, Literal, Annotated
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 T = TypeVar("T")
 
@@ -108,6 +108,39 @@ class SummaryRow(BaseModel):
     quantity: int
     value: float
     share: float = 0.0
+
+
+def normalize_tags(value: str | None) -> str | None:
+    parts = list(dict.fromkeys(t.strip() for t in (value or "").replace("，", ",").split(",") if t.strip()))
+    if len(parts) > 20 or any(len(t) > 32 for t in parts):
+        raise ValueError("最多 20 个标签，单个标签最长 32 字")
+    return ",".join(parts) or None
+
+
+class AssetPatch(BaseModel):
+    model_config = {"extra": "forbid"}
+    tags: str | None = Field(default=None, max_length=2000)
+    name_custom: str | None = Field(default=None, max_length=120)
+
+    @field_validator("tags")
+    @classmethod
+    def valid_tags(cls, value):
+        return normalize_tags(value)
+
+
+class BulkTags(BaseModel):
+    model_config = {"extra": "forbid"}
+    asset_ids: list[Annotated[int, Field(strict=True, gt=0)]] = Field(min_length=1, max_length=500)
+    tags: str = Field(min_length=1, max_length=2000)
+    mode: Literal["add", "replace"] = "add"
+
+    @field_validator("tags")
+    @classmethod
+    def valid_tags(cls, value):
+        normalized = normalize_tags(value)
+        if not normalized:
+            raise ValueError("tags 不能为空")
+        return normalized
 
 
 class UpdateRequest(BaseModel):

@@ -76,7 +76,7 @@ def _session_uid(db: Session, raw: str | None) -> int | None:
     return session.user_id
 
 
-def _resolve_user(db: Session, claims: dict, raw_session: str | None = None) -> User:
+def _resolve_user(db: Session, claims: dict, raw_session: str | None = None, raw_device: str | None = None) -> User:
     """决定这次授权回来的角色挂到谁名下。
 
     这是**单操作者**工具：一个 Web 实例只服务一个人，所有授权的角色
@@ -91,7 +91,9 @@ def _resolve_user(db: Session, claims: dict, raw_session: str | None = None) -> 
     """
     uid = _session_uid(db, raw_session)
     if uid:
-        current = db.get(User, uid)
+        from app.api.deps import _resolve
+
+        current, _, _ = _resolve(db, raw_session, raw_device)
         if current is not None:
             return current
 
@@ -137,7 +139,7 @@ def _handle_callback(
         device_id = read_device(raw_device) or new_device_id()
 
         character = db.scalar(select(Character).where(Character.character_id == character_id))
-        target = _resolve_user(db, claims, raw_session)
+        target = _resolve_user(db, claims, raw_session, raw_device)
         if character is None:
             character = Character(
                 user_id=target.id,
