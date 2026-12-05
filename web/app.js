@@ -238,6 +238,7 @@ async function boot() {
   await loadViews();
   await loadHealth();
   await loadFacets();
+  await loadAiStatus();
   renderOwnerSelect();
   renderHead();
   bindStickyLayout(); // 顶栏 / 角色卡的悬浮定位
@@ -732,7 +733,23 @@ async function loadAssets() {
   state.page = Math.max(1, Number(state.page) || 1);
   state.pageSize = Math.min(500, Math.max(1, Number(state.pageSize) || 50));
   const params = queryParams({ page: state.page, page_size: state.pageSize });
-  const body = await api("/api/assets?" + params.toString());
+  const table = $("assetTable");
+  // 加载态：请求期间给表加遮罩，翻页按钮先禁用，避免连点产生竞态
+  if (table) {
+    table.classList.add("is-loading");
+    table.setAttribute("aria-busy", "true");
+  }
+  if ($("btnPrev")) $("btnPrev").disabled = true;
+  if ($("btnNext")) $("btnNext").disabled = true;
+  let body;
+  try {
+    body = await api("/api/assets?" + params.toString());
+  } finally {
+    if (table) {
+      table.classList.remove("is-loading");
+      table.removeAttribute("aria-busy");
+    }
+  }
   state.total = body.meta.total;
   renderRows(body.data);
   const pages = Math.max(1, Math.ceil(state.total / state.pageSize));
@@ -1139,6 +1156,7 @@ function showModal({
         </div>
       </div>`;
     host.hidden = false;
+    document.body.classList.add("modal-open");
 
     const okBtn = $("modalOk");
     const cancelBtn = $("modalCancel");
@@ -1156,6 +1174,7 @@ function showModal({
     const close = (value) => {
       host.hidden = true;
       host.innerHTML = "";
+      document.body.classList.remove("modal-open");
       document.removeEventListener("keydown", onKey);
       if (prevFocus && typeof prevFocus.focus === "function") prevFocus.focus();
       resolve(value);
@@ -1750,6 +1769,138 @@ function currentCardLabel() {
   return hit ? hit.name : "当前角色";
 }
 
+// ---------- AI 洞察 ----------
+/** 后端配了模型才显示入口：没配就完全不出现，不给「点了没反应」的按钮 */
+async function loadAiStatus() {
+  const nav = $("sideNavAi");
+  const panel = $("aiPanel");
+  let enabled = false;
+  try {
+    const body = await api("/api/ai/status");
+    enabled = Boolean(body.data && body.data.enabled);
+    state.aiModel = (body.data && body.data.model) || "";
+  } catch (_) {
+    enabled = false;
+  }
+  state.aiEnabled = enabled;
+  if (nav) nav.hidden = !enabled;
+  if (panel) panel.hidden = !enabled;
+  if (enabled) updateAiScope();
+}
+
+function updateAiScope() {
+  const scope = $("aiScope");
+  if (scope) {
+    scope.textContent = `${currentCardLabel()} · ${state.aiModel || "模型"}`;
+  }
+}
+
+/** 极简排版：把模型输出的段落 / 列表渲染成人能读的结构，不引入 markdown 库 */
+function renderAiText(text) {
+  const lines = String(text || "").split(/\r?\n/);
+  const html = [];
+  let inList = false;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) {
+      if (inList) { html.push("</ul>"); inList = false; }
+      continue;
+    }
+    if (/^([-*•]|\d+[.、])\s+/.test(line)) {
+      if (!inList) { html.push('<ul class="ai-list">'); inList = true; }
+      html.push(`<li>${escapeHtml(line.replace(/^([-*•]|\d+[.、])\s+/, ""))}</li>`);
+      continue;
+    }
+    if (inList) { html.push("</ul>"); inList = false; }
+    if (/^#{1,4}\s+/.test(line)) {
+      html.push(`<h4>${escapeHtml(line.replace(/^#{1,4}\s+/, ""))}</h4>`);
+    } else {
+      html.push(`<p>${escapeHtml(line)}</p>`);
+    }
+  }
+  if (inList) html.push("</ul>");
+  return html.join("");
+}
+
+async function runAiSummary() {
+  const out = $("aiOut");
+  const btn = $("btnAiSummary");
+  if (!out) return;
+  out.hidden = false;
+  out.innerHTML = '<p class="ai-loading">正在分析当前角色卡的资产…</p>';
+  if (btn) btn.disabled = true;
+  const params = new URLSearchParams({ mode: state.mode });
+  if (state.characterId) params.set("character_id", state.characterId);
+  try {
+    const body = await api("/api/ai/summary?" + params.toString(), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ character_id: state.characterId ? Number(state.characterId) : null, mode: state.mode }),
+    });
+    const data = body.data || {};
+    out.innerHTML = `${renderAiText(data.text)}
+      <p class="ai-meta">${escapeHtml(data.scope || currentCardLabel())} · ${escapeHtml(data.model || "")}
+      · ${fmtInt(Math.round((data.took_ms || 0) / 1000))} 秒</p>`;
+  } catch (err) {
+    out.innerHTML = `<p class="ai-error">生成失败：${escapeHtml(String(err.message || err))}</p>`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function runAiAsk() {
+  const input = $("aiQuestion");
+  const out = $("aiOut");
+  const btn = $("btnAiAsk");
+  if (!input || !out) return;
+  const question = input.value.trim();
+  if (!question) {
+    input.focus();
+    return;
+  }
+  out.hidden = false;
+  out.innerHTML = '<p class="ai-loading">正在根据资产数据回答…</p>';
+  if (btn) btn.disabled = true;
+  try {
+    const body = await api("/api/ai/ask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        question,
+        character_id: state.characterId ? Number(state.characterId) : null,
+        mode: state.mode,
+      }),
+    });
+    const data = body.data || {};
+    out.innerHTML = `<p class="ai-q">Q：${escapeHtml(data.question || question)}</p>
+      ${renderAiText(data.text)}
+      <p class="ai-meta">${escapeHtml(data.scope || currentCardLabel())} · ${escapeHtml(data.model || "")}
+      · ${fmtInt(Math.round((data.took_ms || 0) / 1000))} 秒</p>`;
+  } catch (err) {
+    out.innerHTML = `<p class="ai-error">回答失败：${escapeHtml(String(err.message || err))}</p>`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/** 空状态里的「清除筛选」：把筛选条件一次清干净 */
+function clearFilters() {
+  state.q = "";
+  state.category = "";
+  state.tech = [];
+  state.locationId = "";
+  state.page = 1;
+  const search = $("search");
+  if (search) search.value = "";
+  const category = $("categoryFilter");
+  if (category) category.value = "";
+  const tech = $("techFilter");
+  if (tech) tech.value = "";
+  const location = $("locationFilter");
+  if (location) location.value = "";
+  loadFacets().then(refresh);
+}
+
 // ---------- 趋势 ----------
 async function loadTrend() {
   const params = new URLSearchParams({ days: String(state.trendDays), mode: state.mode });
@@ -2324,6 +2475,22 @@ function bind() {
   on("cardChange", "click", () =>
     openMovement().catch((err) => pushLog("error", String(err.message || err)))
   );
+  on("btnAiSummary", "click", () =>
+    runAiSummary().catch((err) => pushLog("error", String(err.message || err)))
+  );
+  on("btnAiAsk", "click", () =>
+    runAiAsk().catch((err) => pushLog("error", String(err.message || err)))
+  );
+  const aiInput = $("aiQuestion");
+  if (aiInput) {
+    aiInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        runAiAsk().catch((err) => pushLog("error", String(err.message || err)));
+      }
+    });
+  }
+  on("btnClearFilters", "click", () => clearFilters());
   on("btnWalletClose", "click", () => toggleWalletPanel(false));
   const excludeBox = $("excludeTransfers");
   if (excludeBox) {

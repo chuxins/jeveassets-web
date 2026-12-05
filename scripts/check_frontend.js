@@ -141,6 +141,16 @@ function makeEl(id) {
     },
     focus() {},
     click() {},
+    setAttribute(name, value) {
+      el._attrs = el._attrs || {};
+      el._attrs[name] = String(value);
+    },
+    getAttribute(name) {
+      return (el._attrs || {})[name] ?? null;
+    },
+    removeAttribute(name) {
+      if (el._attrs) delete el._attrs[name];
+    },
     // 布局测量：sticky 偏移要靠它算顶栏高度
     getBoundingClientRect() {
       return { width: 1200, height: 58, top: 0, left: 0, right: 1200, bottom: 58, x: 0, y: 0 };
@@ -233,6 +243,19 @@ function fakeFetch(url, options) {
   let body = { data: [], meta: { total: 0, page: 1, page_size: 50 } };
   if (u.includes("/auth/mock")) {
     body = { ok: true, user: "tester", user_id: 2 };
+  } else if (u.includes("/api/ai/status")) {
+    body = { data: { enabled: true, model: "test-model" } };
+  } else if (u.includes("/api/ai/summary")) {
+    body = {
+      data: {
+        text: "结论：资产集中在大宗材料。\n- 三钛合金 约 50.00 万\n- 审判者级 约 6,800.00 万",
+        model: "test-model",
+        scope: "tester",
+        mode: "sell_avg",
+        took_ms: 1200,
+        context_chars: 300,
+      },
+    };
   } else if (u.includes("/api/me")) {
     body = {
       user_id: 2,
@@ -1020,7 +1043,7 @@ async function runChecks() {
       // 从整份 HTML 数导航项：stub 里的元素没有真正解析子节点，
       // nav.querySelectorAll 恒为空，用 document 级选择器才反映实际 HTML
       const items = document.querySelectorAll(".side-nav-item");
-      checks.push(["导航项数量", items.length === 8, `${items.length} 项`]);
+      checks.push(["导航项数量", items.length === 9, `${items.length} 项`]);
       const hasSideNavClass = document.body.classList.contains("has-side-nav");
       checks.push([
         "正文右移",
@@ -1128,6 +1151,32 @@ async function runChecks() {
     } else {
       checks.push(["去向请求", false, "原因标签没绑定点击"]);
     }
+  }
+
+  // AI 洞察：后端启用时面板可见，点「生成摘要」能拿到并渲染结果
+  {
+    const nav = store.get("sideNavAi");
+    const panel = store.get("aiPanel");
+    checks.push(["AI 导航可见", Boolean(nav) && nav.hidden === false, nav && !nav.hidden ? "已显示" : "仍隐藏"]);
+    checks.push(["AI 面板可见", Boolean(panel) && panel.hidden === false, panel && !panel.hidden ? "已显示" : "仍隐藏"]);
+
+    const btn = store.get("btnAiSummary");
+    if (btn && btn._handlers && btn._handlers.click) {
+      const before = fetchCalls.length;
+      btn._handlers.click();
+      await wait(120);
+      const asked = fetchCalls.slice(before).some((u) => u.includes("/api/ai/summary"));
+      checks.push(["AI 摘要请求", asked, asked ? "调了 /api/ai/summary" : "没发请求"]);
+      const out = store.get("aiOut");
+      const html = out ? String(out.innerHTML || "") : "";
+      const rendered = html.includes("资产集中在大宗材料") && html.includes("ai-list");
+      checks.push(["AI 摘要渲染", rendered, rendered ? "正文 + 列表已渲染" : "结果区为空"]);
+    } else {
+      checks.push(["AI 摘要请求", false, "按钮没绑定 click"]);
+    }
+
+    const clear = store.get("btnClearFilters");
+    checks.push(["空状态清除筛选", Boolean(clear), clear ? "有按钮" : "缺按钮"]);
   }
 
   // 角色卡 → 资产变动只看这张卡：趋势请求、明细请求都要带 character_id

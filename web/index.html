@@ -38,6 +38,7 @@
     <a class="side-nav-item" href="#contractPanel" data-target="contractPanel">合同</a>
     <a class="side-nav-item" href="#walletPanel" data-target="walletPanel">钱包</a>
     <a class="side-nav-item" href="#assetTable" data-target="assetTable">资产</a>
+    <a class="side-nav-item" id="sideNavAi" href="#aiPanel" data-target="aiPanel" hidden>AI 洞察</a>
     <div class="side-nav-foot">
       <button id="btnTop" class="btn ghost tiny" title="回到顶部">↑ 顶部</button>
     </div>
@@ -191,6 +192,25 @@
       <div class="trend-chart" id="trendChart"></div>
     </section>
 
+    <!-- AI 洞察：后端配了模型才显示 -->
+    <section class="trend ai-panel" id="aiPanel" hidden>
+      <div class="trend-head">
+        <h3>AI 洞察</h3>
+        <span class="hint small" id="aiScope"></span>
+        <button id="btnAiSummary" class="btn primary small" title="用当前角色卡的资产数据生成一段洞察">生成摘要</button>
+      </div>
+      <div class="ai-ask">
+        <input id="aiQuestion" class="control grow" type="text" maxlength="500"
+               placeholder="就当前资产提问，例如：钱主要压在哪？这次变动说明了什么？" />
+        <button id="btnAiAsk" class="btn ghost small">提问</button>
+      </div>
+      <div class="ai-out" id="aiOut" hidden></div>
+      <p class="modal-note ai-note">
+        模型只看到系统算好的聚合数字（总量、品类、变动 Top、价格质量），不会自己估值；
+        未配置模型时这里不显示。
+      </p>
+    </section>
+
     <div class="layout">
       <aside class="sidebar">
         <h3>汇总</h3>
@@ -234,7 +254,7 @@
             <thead><tr id="tableHead"></tr></thead>
             <tbody id="tableBody"></tbody>
           </table>
-          <div id="emptyState" class="empty" hidden>没有符合条件的资产</div>
+          <div id="emptyState" class="empty" hidden><span>没有符合条件的资产</span><button id="btnClearFilters" class="btn ghost small">清除筛选</button></div>
         </div>
 
         <footer class="pager">

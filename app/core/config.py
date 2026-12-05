@@ -63,6 +63,15 @@ class Settings(BaseSettings):
     # 调度启动作业后，隔多久再允许下一轮（防止小 TTL 任务把线程池填满）
     scheduler_cooldown: int = 30
 
+    # --- AI 洞察 ---
+    # OpenAI 兼容接口；留空 = 关闭（界面不显示 AI 面板，接口回 503）
+    ai_base_url: str = ""
+    ai_api_key: str = ""
+    ai_model: str = ""
+    ai_timeout: float = 60.0
+    # 单次请求最多带多少字的上下文，防止把整库数据塞进提示词
+    ai_context_limit: int = 6000
+
     # --- 估值口径 ---
     # 这些品类/档次不用 SDE 底价兜底：没有市价就直接记「无市价」（按 0 计）。
     # 理由：它们的 SDE base_price 是理论值或早已失真，而公开市场根本取不到价——
@@ -129,6 +138,9 @@ class Settings(BaseSettings):
         p = ROOT / "data"
         p.mkdir(parents=True, exist_ok=True)
         return p
+
+    def ai_configured(self) -> bool:
+        return bool(self.ai_base_url and self.ai_api_key and self.ai_model)
 
     def esi_configured(self) -> bool:
         return bool(self.esi_client_id and self.esi_client_secret)

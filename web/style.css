@@ -750,6 +750,125 @@ button.mv-kind:hover { border-color: var(--accent); color: var(--text); }
 .btn.danger:hover:not(:disabled) { background: rgba(255, 107, 107, 0.24); }
 .btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
+
+/* ================= AI 洞察 ================= */
+.ai-panel .ai-ask {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 10px 0 4px;
+}
+.ai-ask .control { min-width: 0; }
+.ai-out {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #0e1620;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text);
+}
+.ai-out h4 { margin: 10px 0 6px; font-size: 13px; color: var(--accent); }
+.ai-out p { margin: 0 0 8px; }
+.ai-list { margin: 0 0 8px 18px; padding: 0; }
+.ai-list li { margin: 2px 0; color: var(--text); }
+.ai-q { color: var(--warn); }
+.ai-meta { margin: 8px 0 0; font-size: 11px; color: var(--muted); }
+.ai-error { margin: 0; color: var(--danger); }
+.ai-loading { margin: 0; color: var(--muted); }
+.ai-loading::after {
+  content: "";
+  display: inline-block;
+  width: 6px; height: 6px;
+  margin-left: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: ai-pulse 1s infinite ease-in-out;
+}
+@keyframes ai-pulse { 0%,100% { opacity: .25 } 50% { opacity: 1 } }
+.ai-note { margin-top: 8px; }
+
+/* ================= 通用打磨 ================= */
+body.modal-open { overflow: hidden; }
+
+/* 键盘可达性：所有可点元素统一 focus 轮廓 */
+.btn:focus-visible,
+.control:focus-visible,
+.side-nav-item:focus-visible,
+.tab:focus-visible,
+.card.clickable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* 数字统一等宽，表格纵向对齐更整齐 */
+.card strong,
+.journal-table td.num,
+#assetTable td.num,
+.contract-summary strong,
+.ws-item strong {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 统计卡：轻抬升 + 过渡，让「可点」与「纯展示」区分开 */
+.cards .card {
+  transition: border-color .12s ease, transform .12s ease, background .12s ease;
+}
+.cards .card:hover { border-color: #2c3a4b; }
+.card.clickable:hover { transform: translateY(-1px); }
+
+/* 表格：表头吸顶、行悬停、加载态遮罩 */
+.journal-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #0e1620;
+}
+.journal-table tbody tr { transition: background .1s ease; }
+.journal-table tbody tr:hover { background: rgba(76, 194, 255, 0.06); }
+table.is-loading { position: relative; }
+table.is-loading tbody { opacity: .35; }
+table.is-loading::after {
+  content: "";
+  position: absolute;
+  inset: 40px 0 auto 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation: load-sweep 1.1s infinite linear;
+}
+@keyframes load-sweep { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+
+/* 空状态：文案 + 一键清除筛选 */
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+/* 窄屏：侧栏改成横向条，避免挤掉内容 */
+@media (max-width: 980px) {
+  .side-nav {
+    position: sticky;
+    top: var(--topbar-h, 58px);
+    bottom: auto;
+    width: auto;
+    flex-direction: row;
+    gap: 6px;
+    padding: 8px 10px;
+    overflow-x: auto;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .side-nav-group { display: none; }
+  .side-nav-item { white-space: nowrap; border-left: 0; border-bottom: 2px solid transparent; }
+  .side-nav-item.active { border-left: 0; border-bottom-color: var(--accent); }
+  .side-nav-foot { margin-left: auto; }
+  body.has-side-nav { padding-left: 0; }
+  .ai-ask { flex-wrap: wrap; }
+}
+
 /* ---------- 合同面板 ---------- */
 .contract-summary {
   display: flex;

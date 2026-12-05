@@ -79,9 +79,12 @@ def healthz() -> dict:
         "app": settings.app_name,
         "version": app.version,
         "mock_mode": settings.mock_mode,
+        # 前端据此决定要不要显示 AI 面板
+        "ai_enabled": settings.ai_configured(),
     }
 
 
+from app.api.routes import ai as ai_routes  # noqa: E402
 from app.api.routes import assets as assets_routes  # noqa: E402
 from app.api.routes import auth as auth_routes  # noqa: E402
 from app.api.routes import characters as character_routes  # noqa: E402
@@ -96,6 +99,7 @@ from app.api.routes import update as update_routes  # noqa: E402
 from app.api.routes import views as view_routes  # noqa: E402
 from app.api.routes import wallet as wallet_routes  # noqa: E402
 
+app.include_router(ai_routes.router)
 app.include_router(auth_routes.router)
 app.include_router(character_routes.router)
 app.include_router(assets_routes.router)
