@@ -13,17 +13,29 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Sequence
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, false, func, select
 from sqlalchemy.orm import Session
 
 from app.db import utcnow
-from app.models import Asset, AssetSnapshot, Character, ItemType, WalletBalance
+from app.models import (
+    Asset,
+    AssetSnapshot,
+    AssetSnapshotItem,
+    Character,
+    ItemType,
+    Location,
+    WalletBalance,
+)
 from app.services import valuation
 from app.services.i18n import zh_category
 from app.services.upsert import upsert
 
 # 只保留这么多天，再久的自动删（一天一个角色一条，3500 条 ≈ 10 年）
 KEEP_DAYS = 3650
+
+# 明细保留期比汇总短得多：明细只用来回答「这次变动是哪几件东西」，
+# 几百个物品 × 每天一条，留太久会把库撑大，而没人会翻一年前的单件差异。
+DETAIL_KEEP_DAYS = 180
 
 
 def day_key(moment: datetime | None = None) -> datetime:
@@ -115,6 +127,40 @@ def _aggregate(db: Session, character_id: int, mode: str) -> SnapshotResult:
     )
 
 
+def _aggregate_items(db: Session, character_id: int, mode: str) -> list[dict[str, Any]]:
+    """把当前资产按「物品 × 真实地点」折叠成明细行。
+
+    折叠而不是逐行存：同一件装备散在几个货柜里对「这次涨了多少」没有意义，
+    按 type_id + 真实地点合并后行数从几万降到几百，按天存才现实。
+    """
+    from app.services.assets_query import value_expr
+
+    real_location = func.coalesce(Asset.root_location_id, Asset.location_id, 0)
+    stmt = (
+        select(
+            Asset.type_id.label("type_id"),
+            real_location.label("loc"),
+            func.coalesce(func.sum(Asset.quantity), 0).label("quantity"),
+            func.coalesce(func.sum(value_expr(mode)), 0.0).label("value"),
+        )
+        .select_from(Asset)
+        # 价格表达式引用了 item_types.base_price，必须显式 join，
+        # 否则 SQLAlchemy 会把它塞进 FROM 变成笛卡尔积（见 assets_query 的注释）
+        .join(ItemType, ItemType.type_id == Asset.type_id, isouter=True)
+        .where(Asset.character_id == character_id)
+        .group_by(Asset.type_id, real_location)
+    )
+    return [
+        {
+            "type_id": int(type_id),
+            "root_location_id": int(loc or 0),
+            "quantity": int(quantity or 0),
+            "value": float(value or 0.0),
+        }
+        for type_id, loc, quantity, value in db.execute(stmt)
+    ]
+
+
 def take(
     db: Session, character_ids: Sequence[int] | None = None, mode: str | None = None
 ) -> list[SnapshotResult]:
@@ -169,6 +215,28 @@ def take(
                 "created_at",
             ],
         )
+        # 明细：同一天重跑整体替换，否则改过的资产会留下已经不存在的旧行
+        db.execute(
+            delete(AssetSnapshotItem).where(
+                AssetSnapshotItem.character_id == result.character_id,
+                AssetSnapshotItem.day == result.day,
+                AssetSnapshotItem.mode == result.mode,
+            )
+        )
+        db.add_all(
+            [
+                AssetSnapshotItem(
+                    character_id=result.character_id,
+                    day=result.day,
+                    mode=result.mode,
+                    type_id=row["type_id"],
+                    root_location_id=row["root_location_id"],
+                    quantity=row["quantity"],
+                    value=row["value"],
+                )
+                for row in _aggregate_items(db, result.character_id, mode)
+            ]
+        )
         results.append(result)
     db.commit()
     _prune(db)
@@ -183,9 +251,16 @@ def _prune(db: Session) -> int:
     )
     for row in stale:
         db.delete(row)
-    if stale:
+
+    # 明细走更短的保留期
+    detail_cutoff = day_key() - timedelta(days=DETAIL_KEEP_DAYS)
+    removed_items = db.execute(
+        delete(AssetSnapshotItem).where(AssetSnapshotItem.day < detail_cutoff)
+    ).rowcount or 0
+
+    if stale or removed_items:
         db.commit()
-    return len(stale)
+    return len(stale) + int(removed_items)
 
 
 def history(
@@ -196,6 +271,25 @@ def history(
 ) -> dict[str, Any]:
     """时间序列 + 变化对比，直接喂给前端画图。"""
     mode = mode or valuation.DEFAULT_MODE
+    # 传了空的角色集合 = 当前设备一个角色都看不到。这时不能「不加过滤」，
+    # 否则会把别的设备/别的账号的快照一起算进来。
+    if character_ids is not None and not list(character_ids):
+        return {
+            "mode": mode,
+            "days": days,
+            "points": [],
+            "latest": None,
+            "change": {
+                "current": 0.0,
+                "previous": None,
+                "delta": None,
+                "percent": None,
+                "since": None,
+                "basis": "asset",
+                "asset_current": 0.0,
+                "asset_delta": None,
+            },
+        }
     since = day_key() - timedelta(days=max(1, days))
     stmt = (
         select(
@@ -305,6 +399,188 @@ def _change(
     }
 
 
+def _movement_key(row: AssetSnapshotItem) -> tuple[int, int, int]:
+    return (row.character_id, row.type_id, row.root_location_id)
+
+
+def _kind_label(quantity_prev: int, quantity_cur: int) -> str:
+    if quantity_prev == 0:
+        return "新增"
+    if quantity_cur == 0:
+        return "清空"
+    if quantity_cur > quantity_prev:
+        return "数量增加"
+    if quantity_cur < quantity_prev:
+        return "数量减少"
+    return "仅价格变化"
+
+
+def movement(
+    db: Session,
+    character_ids: Sequence[int] | None = None,
+    mode: str | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """【较上次】卡片点开后看到的明细：哪几件东西让资产变了多少。
+
+    比较的两天与 `_change()` 完全一致（最近两个有快照的日子），否则卡片上的
+    「+128 亿」会和明细加总对不上，用户只会以为哪边算错了。
+
+    变动拆成两段，相加等于总额差：
+
+        delta = (qty_cur - qty_prev) * unit_prev + (unit_cur - unit_prev) * qty_cur
+                └──── 数量影响 ────┘            └──── 价格影响 ────┘
+    """
+    mode = mode or valuation.DEFAULT_MODE
+    limit = max(1, min(2000, int(limit or 200)))
+    ids = [int(i) for i in character_ids] if character_ids else []
+    no_scope = character_ids is not None and not ids
+
+    day_stmt = select(AssetSnapshot.day).where(AssetSnapshot.mode == mode)
+    if no_scope:
+        day_stmt = day_stmt.where(false())
+    if ids:
+        day_stmt = day_stmt.where(AssetSnapshot.character_id.in_(ids))
+    days = list(
+        db.scalars(day_stmt.group_by(AssetSnapshot.day).order_by(AssetSnapshot.day.desc()).limit(2))
+    )
+
+    result: dict[str, Any] = {
+        "mode": mode,
+        "since": days[1].strftime("%Y-%m-%d") if len(days) > 1 else None,
+        "until": days[0].strftime("%Y-%m-%d") if days else None,
+        "rows": [],
+        "row_count": 0,
+        "limit": limit,
+        "detail_available": False,
+        "note": None,
+        "totals": {},
+    }
+    if len(days) < 2:
+        result["note"] = "至少要有两天快照才能比较。点「记一笔」攒够两天再看。"
+        return result
+
+    cur_day, prev_day = days[0], days[1]
+
+    def load(day: datetime) -> dict[tuple[int, int, int], AssetSnapshotItem]:
+        stmt = select(AssetSnapshotItem).where(
+            AssetSnapshotItem.day == day, AssetSnapshotItem.mode == mode
+        )
+        if ids:
+            stmt = stmt.where(AssetSnapshotItem.character_id.in_(ids))
+        return {_movement_key(row): row for row in db.scalars(stmt)}
+
+    cur, prev = load(cur_day), load(prev_day)
+    if not cur and not prev:
+        result["note"] = (
+            "这两天的快照没有物品明细（明细从该功能上线后才开始记录）。"
+            "再记一笔快照之后就能对比了。"
+        )
+        return result
+    result["detail_available"] = True
+
+    keys = set(cur) | set(prev)
+    type_ids = {key[1] for key in keys}
+    location_ids = {key[2] for key in keys} - {0}
+    character_ids_involved = {key[0] for key in keys}
+
+    names: dict[int, tuple[str, str | None]] = {}
+    if type_ids:
+        for type_id, name, category in db.execute(
+            select(
+                ItemType.type_id,
+                func.coalesce(ItemType.name_zh, ItemType.name),
+                ItemType.category_name,
+            ).where(ItemType.type_id.in_(type_ids))
+        ):
+            names[int(type_id)] = (str(name or f"Type #{type_id}"), category)
+
+    places: dict[int, str] = {}
+    if location_ids:
+        for location_id, name in db.execute(
+            select(
+                Location.location_id,
+                func.coalesce(func.nullif(Location.name_zh, ""), Location.name),
+            ).where(Location.location_id.in_(location_ids))
+        ):
+            if name:
+                places[int(location_id)] = str(name)
+
+    owners = {
+        int(row.id): row.name
+        for row in db.scalars(select(Character).where(Character.id.in_(character_ids_involved)))
+    }
+
+    rows: list[dict[str, Any]] = []
+    for key in keys:
+        character_id, type_id, location_id = key
+        before, after = prev.get(key), cur.get(key)
+        quantity_prev = int(before.quantity) if before else 0
+        quantity_cur = int(after.quantity) if after else 0
+        value_prev = float(before.value) if before else 0.0
+        value_cur = float(after.value) if after else 0.0
+        delta = value_cur - value_prev
+        unit_prev = value_prev / quantity_prev if quantity_prev else 0.0
+        unit_cur = value_cur / quantity_cur if quantity_cur else 0.0
+        quantity_effect = (quantity_cur - quantity_prev) * unit_prev
+        # 用减法取价格影响，保证「数量影响 + 价格影响」严格等于总额差
+        price_effect = delta - quantity_effect
+        if not delta and quantity_cur == quantity_prev:
+            continue
+        name, category = names.get(type_id, (f"Type #{type_id}", None))
+        rows.append(
+            {
+                "character_id": character_id,
+                "owner": owners.get(character_id, ""),
+                "type_id": type_id,
+                "name": name,
+                "category_label": zh_category(category),
+                "location": places.get(location_id) or (
+                    f"地点 #{location_id}" if location_id else "未知地点"
+                ),
+                "quantity_prev": quantity_prev,
+                "quantity_cur": quantity_cur,
+                "quantity_delta": quantity_cur - quantity_prev,
+                "unit_price_prev": unit_prev,
+                "unit_price_cur": unit_cur,
+                "value_prev": value_prev,
+                "value_cur": value_cur,
+                "delta": delta,
+                "quantity_effect": quantity_effect,
+                "price_effect": price_effect,
+                "kind": _kind_label(quantity_prev, quantity_cur),
+            }
+        )
+
+    rows.sort(key=lambda row: (abs(row["delta"]), abs(row["quantity_delta"])), reverse=True)
+    result["row_count"] = len(rows)
+    result["rows"] = rows[:limit]
+
+    def wallet_total(day: datetime) -> float | None:
+        stmt = select(func.sum(AssetSnapshot.wallet_balance), func.count(AssetSnapshot.wallet_balance)).where(
+            AssetSnapshot.day == day, AssetSnapshot.mode == mode
+        )
+        if ids:
+            stmt = stmt.where(AssetSnapshot.character_id.in_(ids))
+        total, count = db.execute(stmt).one()
+        return float(total) if count else None
+
+    wallet_prev, wallet_cur = wallet_total(prev_day), wallet_total(cur_day)
+    result["totals"] = {
+        "value_prev": sum(row["value_prev"] for row in rows),
+        "value_cur": sum(row["value_cur"] for row in rows),
+        "delta": sum(row["delta"] for row in rows),
+        "quantity_effect": sum(row["quantity_effect"] for row in rows),
+        "price_effect": sum(row["price_effect"] for row in rows),
+        "wallet_prev": wallet_prev,
+        "wallet_cur": wallet_cur,
+        "wallet_delta": (
+            wallet_cur - wallet_prev if wallet_prev is not None and wallet_cur is not None else None
+        ),
+    }
+    return result
+
+
 def category_delta(
     db: Session,
     character_ids: Sequence[int] | None = None,
@@ -312,6 +588,8 @@ def category_delta(
 ) -> list[dict[str, Any]]:
     """分品类对比最近两天，看哪个品类涨得最多。"""
     mode = mode or valuation.DEFAULT_MODE
+    if character_ids is not None and not list(character_ids):
+        return []
     stmt = (
         select(AssetSnapshot)
         .where(AssetSnapshot.mode == mode)
@@ -370,6 +648,7 @@ def category_delta(
 __all__ = [
     "SnapshotResult",
     "category_delta",
+    "movement",
     "day_key",
     "history",
     "take",

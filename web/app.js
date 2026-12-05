@@ -1062,6 +1062,7 @@ function showModal({
   confirmText = "确认",
   cancelText = "取消",
   danger = false,
+  wide = false, // 明细表这类宽内容用宽弹窗
   validate = null,
   collect = null, // 确认时调用，返回值作为 Promise 的结果
   onOpen = null, // 弹窗渲染完、还没关闭时调用，用来绑内部按钮
@@ -1072,7 +1073,7 @@ function showModal({
 
     host.innerHTML = `
       <div class="modal-mask"></div>
-      <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal${wide ? " wide" : ""}" role="dialog" aria-modal="true">
         <h3 class="modal-title">${escapeHtml(title)}</h3>
         <div class="modal-body">${html}</div>
         ${
@@ -1737,6 +1738,114 @@ function renderTrendChange(change) {
   $("cardChange").classList.toggle("down", !up);
 }
 
+/**
+ * 【较上次】卡片点开：资产变动明细。
+ *
+ * 后端口径与卡片上的总额差完全一致（最近两个快照日），所以明细加总对得上卡片；
+ * 每行的变动再拆成「数量影响 + 价格影响」，一眼看出是囤货还是行情涨了。
+ */
+async function openMovement() {
+  const params = new URLSearchParams({ mode: state.mode });
+  if (state.characterId) params.set("character_id", state.characterId);
+  let body;
+  try {
+    body = await api("/api/snapshots/movement?" + params.toString());
+  } catch (err) {
+    pushLog("error", `读取变动明细失败：${err.message || err}`);
+    return;
+  }
+  const data = body.data || {};
+  const totals = data.totals || {};
+  const rows = data.rows || [];
+
+  const signed = (v) => `${v >= 0 ? "+" : ""}${fmtNum(v)}`;
+  const tone = (v) => (v >= 0 ? "mv-up" : "mv-down");
+  const cell = (v, text) => `<span class="${tone(v)}">${text}</span>`;
+
+  // 多角色才需要「角色」列；单角色时这一列全是同一个名字，纯占地方
+  const owners = new Set(rows.map((r) => r.owner).filter(Boolean));
+  const showOwner = owners.size > 1;
+
+  const facts = data.detail_available
+    ? `<ul class="modal-facts">
+         <li><span>资产变动</span><b class="${totals.delta >= 0 ? "mv-up" : "mv-down"}">${signed(totals.delta || 0)} ISK</b></li>
+         <li><span>数量影响</span><b>${signed(totals.quantity_effect || 0)}</b></li>
+         <li><span>价格影响</span><b>${signed(totals.price_effect || 0)}</b></li>
+         <li><span>现金变动</span><b>${
+           totals.wallet_delta === null || totals.wallet_delta === undefined
+             ? "—"
+             : signed(totals.wallet_delta)
+         }</b></li>
+       </ul>`
+    : "";
+
+  const note = data.note
+    ? `<p class="modal-note">${escapeHtml(data.note)}</p>`
+    : "";
+
+  const table = rows.length
+    ? `<div class="modal-scroll">
+         <table class="journal-table">
+           <thead>
+             <tr>
+               <th>物品</th>
+               ${showOwner ? "<th>角色</th>" : ""}
+               <th>地点</th>
+               <th class="num">数量</th>
+               <th class="num">估值</th>
+               <th class="num">变动</th>
+               <th>原因</th>
+             </tr>
+           </thead>
+           <tbody>
+             ${rows
+               .map(
+                 (r) => `<tr>
+                   <td>${escapeHtml(r.name)}${
+                     r.category_label ? `<small class="mv-kind">${escapeHtml(r.category_label)}</small>` : ""
+                   }</td>
+                   ${showOwner ? `<td>${escapeHtml(r.owner || "—")}</td>` : ""}
+                   <td class="muted">${escapeHtml(r.location || "—")}</td>
+                   <td class="num">${
+                     r.quantity_delta
+                       ? `${fmtInt(r.quantity_prev)} → <b>${fmtInt(r.quantity_cur)}</b>`
+                       : fmtInt(r.quantity_cur)
+                   }</td>
+                   <td class="num">${
+                     r.value_prev
+                       ? `${fmtNum(r.value_prev)} → <b>${fmtNum(r.value_cur)}</b>`
+                       : fmtNum(r.value_cur)
+                   }</td>
+                   <td class="num">${cell(r.delta, signed(r.delta))}</td>
+                   <td><span class="mv-kind">${escapeHtml(r.kind)}</span>${
+                     // 数量没变却变了价：只有这种行才需要单独标注价格影响
+                     r.kind === "仅价格变化" ? "" : ` <small class="muted">价 ${signed(r.price_effect)}</small>`
+                   }</td>
+                 </tr>`
+               )
+               .join("")}
+           </tbody>
+         </table>
+       </div>
+       ${
+         data.row_count > rows.length
+           ? `<p class="modal-note">只显示变动最大的 ${rows.length} 项（共 ${data.row_count} 项）</p>`
+           : ""
+       }`
+    : "";
+
+  await showModal({
+    title:
+      data.since && data.until
+        ? `资产变动明细 · ${data.since} → ${data.until}`
+        : "资产变动明细",
+    html: `${facts}${note}${table}`,
+    confirmText: "关闭",
+    cancelText: "",
+    wide: true,
+  });
+}
+
 /** 用 SVG 手绘折线：净值主图 + 资产/现金辅助线。零依赖，hover 提示挂 <title>。 */
 function renderTrendChart(points) {
   const box = $("trendChart");
@@ -2038,6 +2147,10 @@ function bind() {
 
   // 钱包详情
   on("cardWallet", "click", () => toggleWalletPanel());
+  // 【较上次】卡片：点开物品级变动明细（口径与卡片上的总额差一致）
+  on("cardChange", "click", () =>
+    openMovement().catch((err) => pushLog("error", String(err.message || err)))
+  );
   on("btnWalletClose", "click", () => toggleWalletPanel(false));
   const excludeBox = $("excludeTransfers");
   if (excludeBox) {

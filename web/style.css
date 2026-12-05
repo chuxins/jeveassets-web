@@ -339,6 +339,10 @@ tr.expanded-child td { background: rgba(255, 255, 255, 0.015); }
   color: var(--muted);
   font-size: 13px;
 }
+/* 【较上次】卡片可点开变动明细；cursor/hover 要让这件事看得出来 */
+.card.clickable { cursor: pointer; }
+.card.clickable:hover { border-color: var(--accent); }
+.card.clickable:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #statChange.up, .card.up #statChange { color: var(--accent-2); }
 #statChange.down, .card.down #statChange { color: var(--danger); }
 
@@ -589,6 +593,19 @@ body.scrolled .char-card .cc-net {
   background: #121821;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
   animation: modal-in 0.12s ease-out;
+}
+/* 明细表列多，用宽版弹窗，否则物品名和地点会被挤成一列 */
+.modal.wide { width: min(920px, calc(100vw - 40px)); }
+.modal-scroll { max-height: 52vh; overflow: auto; margin-top: 4px; }
+.mv-up { color: var(--accent-2); }
+.mv-down { color: var(--danger); }
+.mv-kind {
+  padding: 0 5px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--muted);
+  font-size: 10.5px;
+  white-space: nowrap;
 }
 @keyframes modal-in {
   from { opacity: 0; transform: translateY(6px) scale(0.99); }

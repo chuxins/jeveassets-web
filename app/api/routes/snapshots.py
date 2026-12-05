@@ -47,6 +47,26 @@ def snapshot_by_category(
     return {"data": snapshot_service.category_delta(db, ids, mode=mode)}
 
 
+@router.get("/snapshots/movement")
+def snapshot_movement(
+    character_id: int | None = None,
+    mode: str = valuation.DEFAULT_MODE,
+    limit: int = 200,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """【较上次】卡片的明细：拆到物品的增减与价格影响。
+
+    比较的两天与卡片上的总额差完全一致（最近两个有快照的日子），
+    所以明细加总等于卡片上的数字；对不上就是算错了。
+    """
+    characters = resolve_character_scope(db, user, character_id)
+    ids = [c.id for c in characters]
+    if mode not in valuation.PRICE_MODES:
+        mode = valuation.DEFAULT_MODE
+    return {"data": snapshot_service.movement(db, ids, mode=mode, limit=limit)}
+
+
 @router.post("/snapshots")
 def take_snapshot(
     character_id: int | None = None,

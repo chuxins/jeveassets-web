@@ -237,6 +237,38 @@ class AssetSnapshot(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class AssetSnapshotItem(Base):
+    """快照明细：按「角色 × 天 × 估值模式 × 物品 × 地点」聚合的数量与估值。
+
+    汇总表只回答「涨了还是亏了」，回答不了「涨的是哪几件东西」。这张表存的是
+    **聚合后的行**（同一 type_id 在同一地点合并），不是每个 item_id 一行——
+    20 万行资产按 type 折叠后通常只有几百到几千行，按天存才放得下。
+
+    保留期比汇总短（见 `snapshot.DETAIL_KEEP_DAYS`）：明细可以滚掉，曲线不能。
+    `root_location_id` 用 0 表示未知地点，不用 NULL，否则 SQLite 里唯一约束失效。
+    """
+
+    __tablename__ = "asset_snapshot_items"
+    __table_args__ = (
+        UniqueConstraint(
+            "character_id", "day", "mode", "type_id", "root_location_id",
+            name="uq_snapshot_item",
+        ),
+        Index("ix_snapshot_item_day", "day"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    character_id: Mapped[int] = mapped_column(
+        ForeignKey("characters.id", ondelete="CASCADE"), index=True
+    )
+    day: Mapped[datetime] = mapped_column(DateTime)
+    mode: Mapped[str] = mapped_column(String(24), default="sell_avg")
+    type_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    root_location_id: Mapped[int] = mapped_column(BigInteger, default=0)
+    quantity: Mapped[int] = mapped_column(BigInteger, default=0)
+    value: Mapped[float] = mapped_column(Double, default=0.0)
+
+
 class SavedView(Base):
     """保存的筛选方案：把当前筛选/排序/价格模式存下来，下次一键切回。
 

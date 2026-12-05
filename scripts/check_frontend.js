@@ -526,6 +526,37 @@ function fakeFetch(url) {
         expiring: [],
       },
     };
+  } else if (u.includes("/api/snapshots/movement")) {
+    body = {
+      data: {
+        mode: "sell_avg",
+        since: "2026-11-09",
+        until: "2026-11-10",
+        rows: [
+          {
+            character_id: 2, owner: "tester", type_id: 1, name: "狂怒者级", category_label: "舰船",
+            location: "吉他 IV", quantity_prev: 1, quantity_cur: 2, quantity_delta: 1,
+            unit_price_prev: 1e7, unit_price_cur: 1e7, value_prev: 1e7, value_cur: 2e7,
+            delta: 1e7, quantity_effect: 1e7, price_effect: 0, kind: "数量增加",
+          },
+          {
+            character_id: 2, owner: "tester", type_id: 2, name: "三钛合金", category_label: "材料",
+            location: "吉他 IV", quantity_prev: 5000, quantity_cur: 5000, quantity_delta: 0,
+            unit_price_prev: 4, unit_price_cur: 5, value_prev: 2e4, value_cur: 2.5e4,
+            delta: 5000, quantity_effect: 0, price_effect: 5000, kind: "仅价格变化",
+          },
+        ],
+        row_count: 2,
+        limit: 200,
+        detail_available: true,
+        note: null,
+        totals: {
+          value_prev: 1.002e7, value_cur: 2.00025e7, delta: 1.0005e7,
+          quantity_effect: 1e7, price_effect: 5000,
+          wallet_prev: 5e8, wallet_cur: 5.2e8, wallet_delta: 2e7,
+        },
+      },
+    };
   } else if (u.includes("/api/snapshots/by-category")) {
     body = { data: [{ key: "Ship", label: "舰船", current: 1e8, previous: 9e7, delta: 1e7, percent: 11.1 }] };
   } else if (u.includes("/api/snapshots")) {
@@ -941,6 +972,29 @@ async function runChecks() {
     await wait(100);
     checks.push(["加载期间筛选保留最后一次请求", /q=latest/.test(lastAssetUrl()), lastAssetUrl()]);
     sandbox.fetch = originalFetch;
+  }
+
+  // 【较上次】卡片 → 资产变动明细弹窗（物品级差异 + 数量/价格拆分）
+  {
+    const card = store.get("cardChange");
+    const host = store.get("modalHost");
+    if (card && card._handlers && card._handlers.click && host) {
+      host.hidden = true;
+      host.innerHTML = "";
+      card._handlers.click();
+      await wait(80);
+      const html = String(host.innerHTML || "");
+      const opened = !host.hidden && html.includes("资产变动明细");
+      checks.push(["较上次明细弹窗", opened, opened ? "已打开" : "没打开"]);
+      const hasRows = html.includes("狂怒者级") && html.includes("三钛合金");
+      checks.push(["变动明细表行", hasRows, hasRows ? "列出 2 项" : "缺明细行"]);
+      const decomposed = html.includes("数量影响") && html.includes("价格影响");
+      checks.push(["变动拆分口径", decomposed, decomposed ? "数量/价格影响已展示" : "缺拆分"]);
+      const called = fetchCalls.some((u) => u.includes("/api/snapshots/movement"));
+      checks.push(["明细接口调用", called, called ? "/api/snapshots/movement" : "没发请求"]);
+    } else {
+      checks.push(["较上次明细弹窗", false, "cardChange 没绑定点击"]);
+    }
   }
 
   report(checks);
