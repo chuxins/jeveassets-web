@@ -63,6 +63,21 @@ class Settings(BaseSettings):
     # 调度启动作业后，隔多久再允许下一轮（防止小 TTL 任务把线程池填满）
     scheduler_cooldown: int = 30
 
+    # --- 估值口径 ---
+    # 这些品类/档次不用 SDE 底价兜底：没有市价就直接记「无市价」（按 0 计）。
+    # 理由：它们的 SDE base_price 是理论值或早已失真，而公开市场根本取不到价——
+    # 兜底会把估值抬到离谱的程度（实例：蓝图底价合计 9.44 万亿，
+    # 某角色 89% 的估值来自 3 张无市价蓝图）。
+    no_fallback_categories: str = (
+        "Blueprint,SKINs,Apparel,Accessories,Personalization,Special Edition Assets,"
+        "Placeables,Lights,Celestial,Entity,Starbase,Structure,Structure Module,"
+        "Infrastructure Upgrades,Sovereignty Structures,Reaction,Ancient Relics,"
+        "Decryptors,Expert Systems,Colony Resources,Planetary Resources,"
+        "Planetary Commodities,Orbitals,Abstract,Owner,Station,WorldSpace"
+    )
+    # 深渊突变件（tech=Abyssal）：每件属性都不同，没有可比市价
+    no_fallback_techs: str = "Abyssal"
+
     # --- 舰船损失（KM）---
     # 明细里把「被击毁的船 + 装配」合并成一行并附 KM 链接；关掉就只剩船本身的清空记录
     killmail_enabled: bool = True

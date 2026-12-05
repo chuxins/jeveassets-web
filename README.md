@@ -205,6 +205,25 @@ GET /api/snapshots/movement?mode=sell_avg&killmails=1
 → rows[].killmail = {id, url, time, total_value, fitted_count, fitted_value}
 ```
 
+### 哪些东西不给 SDE 底价兜底
+
+估值链是「自定义价 → 市场价 → SDE 底价 → 0」。最后一档对**蓝图、深渊突变件、皮肤/杂项**
+是有害的：它们的 `base_price` 是理论值或早已失真，而公开市场根本取不到价，兜底会把估值抬到
+离谱的程度（实例：蓝图类底价合计 9.44 万亿，某角色 89% 的估值来自 3 张无市价蓝图）。
+
+所以这些品类/档次**没有市价就记「无市价」、按 0 计**，不拿底价凑数：
+
+| 配置 | 默认值 | 说明 |
+| --- | --- | --- |
+| `NO_FALLBACK_CATEGORIES` | `Blueprint,SKINs,Apparel,Accessories,Personalization,Special Edition Assets,Placeables,Lights,Celestial,Entity,Starbase,Structure,Structure Module,Infrastructure Upgrades,Sovereignty Structures,Reaction,Ancient Relics,Decryptors,Expert Systems,Colony Resources,Planetary Resources,Planetary Commodities,Orbitals,Abstract,Owner,Station,WorldSpace` | 按 SDE 品类判定 |
+| `NO_FALLBACK_TECHS` | `Abyssal` | 深渊突变件（`tech=Abyssal`），每件属性都不同，没有可比市价 |
+
+判断顺序：**先按品类，再按档次**；命中就走「只认市价」分支（自定义价仍然有效）。
+普通装备/材料/舰船不受影响，没有市价时照旧用 SDE 底价兜底。
+
+> 影响示例（上线前实测）：全库估值 2.68 万亿 → 0.79 万亿，其中蓝图类 1.91 万亿 → 0.17 万亿。
+> 历史快照是按旧口径记的，所以切换当天会看到一次「断崖」，不是真的亏了。
+
 **点【原因】看去向**：原因标签是按钮，点开在表格下方展开这件物品的去向证据，
 每条都标置信度——因为不同数据源能证明的强度差很多：
 

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Iterable, Sequence
 
-from sqlalchemy import Select, and_, case, func, or_, select
+from sqlalchemy import Select, and_, case, false, func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 from app.db import utcnow
@@ -22,11 +22,15 @@ from app.services.i18n import zh_category, zh_flag, zh_security, zh_tech
 SORTABLE: dict[str, Any] = {}
 
 # 价格来源 → 中文标签；前端要能一眼看出「这个数是不是估的」
+# 只看真实市价的价格源（不含 sde 兜底行）——蓝图用它判断「有没有市价」
+MARKET_SOURCES = ("custom", "fuzzwork", "janice")
+
 PRICE_SOURCE_ZH: dict[str, str] = {
     "custom": "自定义价",
     "fuzzwork": "市场价",
     "janice": "Janice 估价",
     "sde": "SDE 底价",
+    "no_market": "无市价",
     "base": "基础价",
     "none": "无报价",
 }
@@ -58,9 +62,53 @@ def price_scalar(mode: str = valuation.DEFAULT_MODE, item_type=None):
 
 def price_source_scalar(mode: str = valuation.DEFAULT_MODE, item_type=None):
     it = ItemType if item_type is None else item_type
-    return (
+    full = (
         select(Price.source)
         .where(Price.type_id == it.type_id, Price.mode == mode)
+        .order_by(_source_priority(), Price.price.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    return case(
+        # 没有市价 → no_market，前端显示「无市价」
+        (_no_fallback_condition(it), func.coalesce(market_source_scalar(mode, it), valuation.NO_MARKET_SOURCE)),
+        else_=full,
+    )
+
+
+def _no_fallback_condition(item_type):
+    """蓝图 / 深渊 / 杂项：没有真实市价就不估，不拿 SDE 底价兜底。
+
+    名单来自配置（`NO_FALLBACK_CATEGORIES` / `NO_FALLBACK_TECHS`），
+    两种命中方式：品类（Blueprint、SKINs…）或档次（Abyssal）。
+    """
+    categories = valuation.no_fallback_category_list()
+    techs = valuation.no_fallback_tech_list()
+    conditions = []
+    if categories:
+        conditions.append(func.coalesce(item_type.category_name, "").in_(categories))
+    if techs:
+        conditions.append(func.coalesce(item_type.tech, "").in_(techs))
+    return or_(*conditions) if conditions else false()
+
+
+def market_price_scalar(mode: str = valuation.DEFAULT_MODE, item_type=None):
+    """只取真实市价（custom / fuzzwork / janice），排除 prices 表里 source='sde' 的兜底行。"""
+    it = ItemType if item_type is None else item_type
+    return (
+        select(Price.price)
+        .where(Price.type_id == it.type_id, Price.mode == mode, Price.source.in_(MARKET_SOURCES))
+        .order_by(_source_priority(), Price.price.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+
+
+def market_source_scalar(mode: str = valuation.DEFAULT_MODE, item_type=None):
+    it = ItemType if item_type is None else item_type
+    return (
+        select(Price.source)
+        .where(Price.type_id == it.type_id, Price.mode == mode, Price.source.in_(MARKET_SOURCES))
         .order_by(_source_priority(), Price.price.desc())
         .limit(1)
         .scalar_subquery()
@@ -69,7 +117,14 @@ def price_source_scalar(mode: str = valuation.DEFAULT_MODE, item_type=None):
 
 def unit_price_expr(mode: str = valuation.DEFAULT_MODE, item_type=None):
     it = ItemType if item_type is None else item_type
-    return func.coalesce(price_scalar(mode, it), it.base_price, 0.0)
+    return case(
+        # 蓝图/深渊/杂项：只认市价，没有就 0（而不是 base_price）
+        (
+            _no_fallback_condition(it),
+            func.coalesce(market_price_scalar(mode, it), 0.0),
+        ),
+        else_=func.coalesce(price_scalar(mode, it), it.base_price, 0.0),
+    )
 
 
 def value_expr(mode: str = valuation.DEFAULT_MODE, asset=None, item_type=None):
