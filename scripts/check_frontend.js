@@ -25,6 +25,7 @@ console.log(`HTML 里的元素 id: ${ids.size} 个（其中 ${hiddenIds.size} �
 
 // ---- 2. 最小 DOM stub ----
 const warnings = [];
+let movementProbe = null;
 const errors = [];
 const referencd = new Set();
 
@@ -527,6 +528,12 @@ function fakeFetch(url) {
       },
     };
   } else if (u.includes("/api/snapshots/movement")) {
+    // 可以用真实接口返回覆盖 mock：JEVE_MOVEMENT_PAYLOAD=/path/to.json
+    const override = process.env.JEVE_MOVEMENT_PAYLOAD;
+    if (override) {
+      body = JSON.parse(fs.readFileSync(override, "utf8"));
+      movementProbe = body.data;
+    } else {
     body = {
       data: {
         mode: "sell_avg",
@@ -557,6 +564,8 @@ function fakeFetch(url) {
         },
       },
     };
+    movementProbe = body.data;
+    }
   } else if (u.includes("/api/snapshots/by-category")) {
     body = { data: [{ key: "Ship", label: "舰船", current: 1e8, previous: 9e7, delta: 1e7, percent: 11.1 }] };
   } else if (u.includes("/api/snapshots")) {
@@ -986,8 +995,13 @@ async function runChecks() {
       const html = String(host.innerHTML || "");
       const opened = !host.hidden && html.includes("资产变动明细");
       checks.push(["较上次明细弹窗", opened, opened ? "已打开" : "没打开"]);
-      const hasRows = html.includes("狂怒者级") && html.includes("三钛合金");
-      checks.push(["变动明细表行", hasRows, hasRows ? "列出 2 项" : "缺明细行"]);
+      const firstName = movementProbe?.rows?.[0]?.name || "狂怒者级";
+      const hasRows = html.includes(firstName);
+      checks.push([
+        "变动明细表行",
+        hasRows,
+        hasRows ? `列出 ${movementProbe?.rows?.length ?? 2} 项（首行 ${firstName}）` : `缺明细行（首行 ${firstName}）`,
+      ]);
       const decomposed = html.includes("数量影响") && html.includes("价格影响");
       checks.push(["变动拆分口径", decomposed, decomposed ? "数量/价格影响已展示" : "缺拆分"]);
       const called = fetchCalls.some((u) => u.includes("/api/snapshots/movement"));

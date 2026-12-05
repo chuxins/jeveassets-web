@@ -471,10 +471,17 @@ def movement(
         return {_movement_key(row): row for row in db.scalars(stmt)}
 
     cur, prev = load(cur_day), load(prev_day)
-    if not cur and not prev:
+    # **两天都得有明细**才能算差异。只有一天有的话，另一边全被当成 0，
+    # 结果是「整库都是新增 / 全部被清空」——数字看着像真的，其实全错。
+    if not cur or not prev:
+        missing = [
+            day.strftime("%Y-%m-%d")
+            for day, rows in ((prev_day, prev), (cur_day, cur))
+            if not rows
+        ]
         result["note"] = (
-            "这两天的快照没有物品明细（明细从该功能上线后才开始记录）。"
-            "再记一笔快照之后就能对比了。"
+            f"{'、'.join(missing)} 的快照没有物品明细（明细从该功能上线后才开始记录），"
+            "缺锚点就没法算差异。等这两天都有明细后再看。"
         )
         return result
     result["detail_available"] = True

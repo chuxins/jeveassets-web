@@ -402,6 +402,65 @@ class TestMovement(unittest.TestCase):
             db.close()
 
 
+class TestPartialDetail(unittest.TestCase):
+    """只有一天有明细时必须拒绝比较，不能把缺失那天当成 0。"""
+
+    def setUp(self) -> None:
+        self.db = make_db()
+        self.cid = seed_character(self.db)
+        snapshot.take(self.db, [self.cid])  # 今天：有明细
+        # 昨天：只有汇总，没有明细（功能上线前的样子）
+        self.db.add(
+            AssetSnapshot(
+                character_id=self.cid,
+                day=snapshot.day_key() - timedelta(days=1),
+                mode="sell_avg",
+                total_value=200.0,
+                total_items=2,
+                total_quantity=52,
+                total_volume=1.0,
+                by_category_json="[]",
+            )
+        )
+        self.db.commit()
+
+    def tearDown(self) -> None:
+        self.db.close()
+
+    def test_anchor_without_detail_refuses_comparison(self) -> None:
+        data = snapshot.movement(self.db, [self.cid])
+        self.assertFalse(data["detail_available"])
+        self.assertEqual(data["rows"], [])
+        # 提示里要点名是哪天缺明细，用户才知道该等哪天
+        self.assertIn("2026", data["note"])
+        self.assertIn("明细", data["note"])
+
+    def test_current_without_detail_refuses_comparison(self) -> None:
+        # 反过来：锚点有明细、当天没有（比如明细任务失败）
+        self.db.query(AssetSnapshotItem).delete()
+        self.db.add(
+            AssetSnapshotItem(
+                character_id=self.cid,
+                day=snapshot.day_key() - timedelta(days=1),
+                mode="sell_avg",
+                type_id=1,
+                root_location_id=100,
+                quantity=1,
+                value=100.0,
+            )
+        )
+        self.db.commit()
+        data = snapshot.movement(self.db, [self.cid])
+        self.assertFalse(data["detail_available"])
+        self.assertEqual(data["rows"], [])
+
+    def test_never_reports_whole_library_as_new(self) -> None:
+        """防回归：绝对不能出现「所有物品都是新增、变动等于全库价值」这种假明细。"""
+        data = snapshot.movement(self.db, [self.cid])
+        self.assertNotEqual(data["totals"].get("delta"), 0.0 and None)
+        self.assertEqual(data["rows"], [])
+
+
 class TestNoScopeLeak(unittest.TestCase):
     """设备上一个角色都看不到时，快照接口不能退化成「查全库」。"""
 
