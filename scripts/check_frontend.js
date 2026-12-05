@@ -216,11 +216,15 @@ const documentListeners = {};
 
 // ---- 3. 浏览器 API stub ----
 const fetchCalls = [];
-function fakeFetch(url) {
+const fetchMethods = [];
+function fakeFetch(url, options) {
   fetchCalls.push(String(url));
+  if (options && options.method) fetchMethods.push(`${options.method} ${String(url)}`);
   const u = String(url);
   let body = { data: [], meta: { total: 0, page: 1, page_size: 50 } };
-  if (u.includes("/api/me")) {
+  if (u.includes("/auth/mock")) {
+    body = { ok: true, user: "tester", user_id: 2 };
+  } else if (u.includes("/api/me")) {
     body = {
       user_id: 2,
       display_name: "tester",
@@ -527,6 +531,34 @@ function fakeFetch(url) {
         expiring: [],
       },
     };
+  } else if (u.includes("/api/snapshots/movement/explain")) {
+    body = {
+      data: {
+        type_id: 11393,
+        name: "审判者级",
+        category: "Ship",
+        since: "2026-12-04",
+        until: "2026-12-05",
+        has_strong: true,
+        signals: [
+          {
+            kind: "killmail", label: "舰船损失", confidence: "高",
+            summary: "1 条 KM 涉及这件物品",
+            details: [{ text: "KM #140336932 · 被击毁的舰船本身", link: "https://zkillboard.com/kill/140336932/" }],
+          },
+          {
+            kind: "contract", label: "合同", confidence: "高",
+            summary: "1 份合同直接列出了这件物品，合计 1 件",
+            details: [{ text: "合同 #123 · finished · 1 件 · 合同价 3,300,000 ISK", link: null }],
+          },
+          {
+            kind: "market", label: "市场", confidence: "低",
+            summary: "市场流水与挂单只作参考，不能确定去向",
+            details: [{ text: "同期有 3 笔市场成交，合计 120,000,000 ISK", link: null }],
+          },
+        ],
+      },
+    };
   } else if (u.includes("/api/snapshots/movement")) {
     // 可以用真实接口返回覆盖 mock：JEVE_MOVEMENT_PAYLOAD=/path/to.json
     const override = process.env.JEVE_MOVEMENT_PAYLOAD;
@@ -547,6 +579,20 @@ function fakeFetch(url) {
             delta: 1e7, quantity_effect: 1e7, price_effect: 0, kind: "数量增加",
           },
           {
+            character_id: 2, owner: "tester", type_id: 11393, name: "审判者级", category: "Ship",
+            category_label: "舰船", location: "吉他 IV", quantity_prev: 1, quantity_cur: 0,
+            quantity_delta: -1, unit_price_prev: 3.3e7, unit_price_cur: 0,
+            value_prev: 3.3e7, value_cur: 0, delta: -3.3e7, quantity_effect: -3.3e7, price_effect: 0,
+            kind: "舰船损失", fitted_count: 17, fitted_value: -8.6e6,
+            killmail: {
+              id: 140336932, url: "https://zkillboard.com/kill/140336932/",
+              time: "2026-12-04T15:40:14", total_value: 37827931.91,
+              fitted_count: 17, fitted_value: -8.6e6,
+            },
+          },
+        ],
+        price_only_rows: [
+          {
             character_id: 2, owner: "tester", type_id: 2, name: "三钛合金", category_label: "材料",
             location: "吉他 IV", quantity_prev: 5000, quantity_cur: 5000, quantity_delta: 0,
             unit_price_prev: 4, unit_price_cur: 5, value_prev: 2e4, value_cur: 2.5e4,
@@ -554,6 +600,7 @@ function fakeFetch(url) {
           },
         ],
         row_count: 2,
+        price_only_count: 2,
         limit: 200,
         detail_available: true,
         note: null,
@@ -611,7 +658,13 @@ const sandbox = {
     },
     scrollTo() {},
   },
-  location: { search: "", href: "http://localhost/", pathname: "/", hash: "" },
+  location: {
+    search: "",
+    href: "http://localhost/",
+    pathname: "/",
+    hash: "",
+    reload() {},
+  },
   history: { replaceState() {}, pushState() {} },
   fetch: fakeFetch,
   EventSource: class {
@@ -639,13 +692,14 @@ const sandbox = {
 sandbox.globalThis = sandbox;
 
 // ---- 6. 静态断言：已删除的元素不该再被引用 ----
-const removed = ["loginPanel", "login-card", "btnMockLogin", "doMockLogin"];
+const removed = ["loginPanel", "login-card"];
 for (const token of removed) {
   if (html.includes(token) || js.includes(token)) {
     errors.push(`已删除的元素仍被引用: ${token}`);
   }
 }
 if (!html.includes("loginBar")) errors.push("缺少 loginBar（未登录提示条）");
+if (!html.includes("btnMockLogin")) errors.push("缺少 btnMockLogin（演示登录按钮）");
 if (!html.includes("btnAddCharacter")) errors.push("缺少 btnAddCharacter（添加角色按钮）");
 
 // ---- 6b. CSS 的 [hidden] 兜底 ----
@@ -1002,12 +1056,76 @@ async function runChecks() {
         hasRows,
         hasRows ? `列出 ${movementProbe?.rows?.length ?? 2} 项（首行 ${firstName}）` : `缺明细行（首行 ${firstName}）`,
       ]);
+      // 仅价格变化默认折叠：容器带 hidden，且给出可展开的开关
+      const folded = /class="mv-price-only" hidden/.test(html);
+      checks.push(["仅价格变化默认折叠", folded, folded ? "容器 hidden" : "价格行直接摊在表里"]);
+      // 舰船损失：必须带 KM 链接和「含装配」摘要
+      const hasKm = html.includes("mv-km") && html.includes("zkillboard.com/kill/");
+      checks.push(["舰船损失挂 KM", hasKm, hasKm ? "有 KM 链接" : "缺 KM 链接"]);
+      const hasFitted = html.includes("含装配");
+      checks.push(["舰船损失含装配", hasFitted, hasFitted ? "标注了装配件数与金额" : "缺装配摘要"]);
+
+      const hasToggle = html.includes("mv-toggle") && html.includes("仅价格变化");
+      checks.push(["折叠区开关", hasToggle, hasToggle ? "有「仅价格变化 N 项」按钮" : "缺开关"]);
+      if (hasToggle) {
+        const toggle = host.querySelector(".mv-toggle");
+        const box = host.querySelector(".mv-price-only");
+        if (toggle && toggle._handlers && toggle._handlers.click && box) {
+          const before = box.hidden;
+          toggle._handlers.click();
+          await wait(30);
+          checks.push([
+            "折叠区可展开",
+            box.hidden !== before,
+            box.hidden !== before ? "点击后状态翻转" : "点击没反应",
+          ]);
+        } else {
+          checks.push(["折叠区可展开", false, "开关没绑定点击"]);
+        }
+      }
       const decomposed = html.includes("数量影响") && html.includes("价格影响");
       checks.push(["变动拆分口径", decomposed, decomposed ? "数量/价格影响已展示" : "缺拆分"]);
       const called = fetchCalls.some((u) => u.includes("/api/snapshots/movement"));
       checks.push(["明细接口调用", called, called ? "/api/snapshots/movement" : "没发请求"]);
     } else {
       checks.push(["较上次明细弹窗", false, "cardChange 没绑定点击"]);
+    }
+  }
+
+  // 原因标签 → 去向面板
+  {
+    const host = store.get("modalHost");
+    const buttons = host ? host.querySelectorAll(".mv-explain") : [];
+    const btn = buttons[0];
+    checks.push(["原因标签可点击", Boolean(btn), btn ? `${buttons.length} 个` : "没有 mv-explain 按钮"]);
+    if (btn && btn._handlers && btn._handlers.click) {
+      const before = fetchCalls.length;
+      btn._handlers.click();
+      await wait(120);
+      const asked = fetchCalls.slice(before).some((u) => u.includes("/movement/explain"));
+      checks.push(["去向请求", asked, asked ? "调了 /movement/explain" : "没发请求"]);
+      const panel = host.querySelector(".mv-explain-out");
+      const html = panel ? String(panel.innerHTML || "") : "";
+      const hasSignals = html.includes("舰船损失") && html.includes("合同");
+      checks.push(["去向证据渲染", hasSignals, hasSignals ? "含 KM/合同证据" : "面板为空"]);
+      const hasConfidence = html.includes("mv-conf-high");
+      checks.push(["去向置信度标注", hasConfidence, hasConfidence ? "高/中/低 已标注" : "缺置信度"]);
+    } else {
+      checks.push(["去向请求", false, "原因标签没绑定点击"]);
+    }
+  }
+
+  // 演示登录：默认隐藏，点了发 POST /auth/mock（mock 关闭时后端回 403）
+  {
+    const btn = store.get("btnMockLogin");
+    checks.push(["演示登录按钮", Boolean(btn), btn ? "存在" : "HTML 里没有 btnMockLogin"]);
+    if (btn && btn._handlers && btn._handlers.click) {
+      btn._handlers.click();
+      await wait(60);
+      const posted = fetchMethods.some((m) => m.startsWith("POST") && m.includes("/auth/mock"));
+      checks.push(["演示登录请求", posted, posted ? "POST /auth/mock" : "没发请求"]);
+    } else {
+      checks.push(["演示登录请求", false, "按钮没绑定 click"]);
     }
   }
 

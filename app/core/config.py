@@ -63,6 +63,10 @@ class Settings(BaseSettings):
     # 调度启动作业后，隔多久再允许下一轮（防止小 TTL 任务把线程池填满）
     scheduler_cooldown: int = 30
 
+    # --- 舰船损失（KM）---
+    # 明细里把「被击毁的船 + 装配」合并成一行并附 KM 链接；关掉就只剩船本身的清空记录
+    killmail_enabled: bool = True
+
     # --- 价格 ---
     price_source: str = "fuzzwork"
     price_regions: str = "10000002,10000043,10000032,10000030,10000042"

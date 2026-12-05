@@ -346,7 +346,9 @@ class TestMovement(unittest.TestCase):
 
     def test_quantity_and_price_split(self) -> None:
         data = snapshot.movement(self.db, [self.cid])
-        rows = {r["type_id"]: r for r in data["rows"]}
+        # 数量真的动了的行在主表；只有价格变的行单独一栏（界面默认折叠）
+        self.assertEqual([r["type_id"] for r in data["rows"]], [1])
+        rows = {r["type_id"]: r for r in data["rows"] + data["price_only_rows"]}
         ship = rows[1]
         self.assertEqual(ship["kind"], "数量增加")
         self.assertAlmostEqual(ship["delta"], 100.0)
@@ -354,6 +356,7 @@ class TestMovement(unittest.TestCase):
         self.assertAlmostEqual(ship["price_effect"], 0.0)
         material = rows[2]
         self.assertEqual(material["kind"], "仅价格变化")
+        self.assertIn(material, data["price_only_rows"])
         self.assertAlmostEqual(material["delta"], -10.0)
         self.assertAlmostEqual(material["quantity_effect"], 0.0)
         self.assertAlmostEqual(material["price_effect"], -10.0)
@@ -362,6 +365,9 @@ class TestMovement(unittest.TestCase):
             data["totals"]["quantity_effect"] + data["totals"]["price_effect"],
             data["totals"]["delta"],
         )
+        # 折叠不影响对账：两栏加起来才是总计
+        self.assertEqual(data["row_count"], len(data["rows"]) + len(data["price_only_rows"]))
+        self.assertEqual(data["price_only_count"], 1)
 
     def test_old_snapshots_without_detail_explain_themselves(self) -> None:
         db = make_db()
@@ -488,6 +494,219 @@ class TestNoScopeLeak(unittest.TestCase):
     def test_none_still_means_all_characters(self) -> None:
         # 调度器/脚本走这条路径：None = 全部角色，不能被上面的守卫误伤
         self.assertTrue(snapshot.history(self.db, None, days=30)["points"])
+
+
+class TestDemoLoginGuard(unittest.TestCase):
+    """/auth/mock 只在空库灌演示数据；已有角色时不能再往里塞演示资产。"""
+
+    def test_skips_seed_when_characters_exist(self) -> None:
+        from unittest.mock import patch
+
+        from sqlalchemy import func, select
+
+        from app.api.routes import auth as auth_routes
+        from app.models import Asset, Character, User
+        from app.services import mock
+
+        db = make_db()
+        try:
+            user = User(display_name="operator", settings_json="{}")
+            db.add(user)
+            db.flush()
+            db.add(Character(user_id=user.id, character_id=123456, name="real"))
+            db.commit()
+            with patch.object(mock, "seed") as seed:
+                auth_routes._ensure_demo_data(db)
+                seed.assert_not_called()
+            self.assertEqual(db.scalar(select(func.count()).select_from(Asset)), 0)
+        finally:
+            db.close()
+
+    def test_seeds_on_empty_database(self) -> None:
+        from unittest.mock import patch
+
+        from app.api.routes import auth as auth_routes
+        from app.services import mock
+
+        db = make_db()
+        try:
+            with patch.object(mock, "seed") as seed:
+                auth_routes._ensure_demo_data(db)
+                seed.assert_called_once()
+        finally:
+            db.close()
+
+
+class TestDemoLoginTarget(unittest.TestCase):
+    """演示登录要登成「已有角色的那个操作者」，否则设备隔离会让人看不到数据。"""
+
+    def test_adopts_operator_user_and_device(self) -> None:
+        from sqlalchemy import select
+
+        from app.api.routes import auth as auth_routes
+        from app.models import Character, User
+
+        db = make_db()
+        try:
+            user = User(display_name="operator", settings_json="{}")
+            db.add(user)
+            db.flush()
+            db.add(Character(user_id=user.id, character_id=11, name="real", device_id="dev-A"))
+            db.add(Character(user_id=user.id, character_id=12, name="orphan", device_id=None))
+            db.commit()
+
+            picked, device = auth_routes._demo_login_target(db)
+            self.assertEqual(picked.id, user.id)
+            self.assertEqual(device, "dev-A")
+            # 跟随同一用户的孤儿角色要被认领到这台设备上，否则永远看不见
+            orphan = db.scalar(select(Character).where(Character.character_id == 12))
+            self.assertEqual(orphan.device_id, "dev-A")
+        finally:
+            db.close()
+
+    def test_empty_database_falls_back_to_demo_user(self) -> None:
+        from app.api.routes import auth as auth_routes
+
+        db = make_db()
+        try:
+            picked, device = auth_routes._demo_login_target(db)
+            self.assertEqual(picked.display_name, "demo")
+            self.assertTrue(device)
+        finally:
+            db.close()
+
+
+class TestShipLossMerge(unittest.TestCase):
+    """舰船损失：船 + 船上装配合并成一行，并挂 KM；合计必须不变。"""
+
+    KILLMAIL_ID = 140000001
+
+    def setUp(self) -> None:
+        from unittest.mock import patch
+
+        from sqlalchemy import select
+
+        from app.models import Character, ItemType, User
+        from app.models import AssetSnapshot, AssetSnapshotItem
+
+        self.db = make_db()
+        self.patch = patch
+        user = User(display_name="km", settings_json="{}")
+        self.db.add(user)
+        self.db.flush()
+        self.character = Character(
+            user_id=user.id, character_id=2124544250, name="victim", device_id="d"
+        )
+        self.db.add(self.character)
+        self.db.add_all([
+            ItemType(type_id=1, name="Rifter", category_name="Ship", volume=1.0, base_price=100.0),
+            ItemType(type_id=3, name="Heat Sink II", category_name="Module", volume=1.0, base_price=50.0),
+            ItemType(type_id=4, name="Cargo Junk", category_name="Material", volume=1.0, base_price=1.0),
+        ])
+        self.db.flush()
+
+        today = snapshot.day_key()
+        yesterday = today - timedelta(days=1)
+        # 昨天：1 条船 + 装备 1 件 + 货舱里的杂物；今天：全没了
+        self.db.add(AssetSnapshot(
+            character_id=self.character.id, day=yesterday, mode="sell_avg", total_value=151.0,
+            total_items=2, total_quantity=2, total_volume=2.0, by_category_json="[]",
+            created_at=yesterday.replace(hour=8),
+        ))
+        self.db.add_all([
+            AssetSnapshotItem(character_id=self.character.id, day=yesterday, mode="sell_avg",
+                              type_id=1, root_location_id=60003760, quantity=1, value=100.0),
+            AssetSnapshotItem(character_id=self.character.id, day=yesterday, mode="sell_avg",
+                              type_id=3, root_location_id=60003760, quantity=1, value=50.0),
+            AssetSnapshotItem(character_id=self.character.id, day=yesterday, mode="sell_avg",
+                              type_id=4, root_location_id=60003760, quantity=1, value=1.0),
+        ])
+        # 今天：船和装备没了，货舱杂物反而多了一堆（用来验证「货舱不算装配、不会被吸收」）
+        self.db.add(AssetSnapshot(
+            character_id=self.character.id, day=today, mode="sell_avg", total_value=2.0,
+            total_items=1, total_quantity=2, total_volume=2.0, by_category_json="[]",
+            created_at=today.replace(hour=9),
+        ))
+        self.db.add(
+            AssetSnapshotItem(character_id=self.character.id, day=today, mode="sell_avg",
+                              type_id=4, root_location_id=60003760, quantity=2, value=2.0)
+        )
+        self.db.commit()
+        self.today = today
+
+    def tearDown(self) -> None:
+        self.db.close()
+
+    def _fake_http(self, *, with_items: bool = True):
+        from app.services import killmail
+
+        killed = (self.today - timedelta(days=1)).replace(hour=15, minute=40, second=14).isoformat()
+
+        def fake(url):
+            if "zkillboard" in url:
+                return [{
+                    "killmail_id": self.KILLMAIL_ID,
+                    "killmail_time": killed + "Z",
+                    "solar_system_id": 30004722,
+                    "victim": {"ship_type_id": 1},
+                    "zkb": {"hash": "h" * 40, "totalValue": 37827931.91},
+                }]
+            # ESI 明细：HiSlot0 装 Heat Sink II，Cargo 里的杂物不算装配
+            return {"victim": {"ship_type_id": 1, "items": [
+                {"flag": 27, "item_type_id": 3, "quantity_destroyed": 1},
+                {"flag": 5, "item_type_id": 4, "quantity_dropped": 1},
+            ] if with_items else []}}
+
+        return self.patch.object(killmail, "http_json", side_effect=fake)
+
+    def test_ship_loss_absorbs_fitted_modules(self) -> None:
+        from app.services import killmail
+
+        with self._fake_http():
+            data = snapshot.movement(self.db, [self.character.id], mode="sell_avg", with_killmails=True)
+
+        self.assertEqual(data.get("killmail_merged"), 1)
+        ship = next(r for r in data["rows"] if r["type_id"] == 1)
+        self.assertEqual(ship["kind"], "舰船损失")
+        self.assertEqual(ship["quantity_prev"], 1)
+        self.assertEqual(ship["quantity_cur"], 0)
+        # 船的「数量」不被装备件数污染；装备金额合并进船这一行
+        self.assertEqual(ship["killmail"]["fitted_count"], 1)
+        self.assertAlmostEqual(ship["killmail"]["fitted_value"], -50.0)
+        self.assertAlmostEqual(ship["delta"], -150.0)
+        self.assertIn(str(self.KILLMAIL_ID), ship["killmail"]["url"])
+        # 装备行被吸收掉，货舱里的杂物不受影响（flag=Cargo 不算装配）
+        self.assertNotIn(3, [r["type_id"] for r in data["rows"] + data["price_only_rows"]])
+        self.assertIn(4, [r["type_id"] for r in data["rows"] + data["price_only_rows"]])
+        # 只是搬家：合计仍然是两天的资产差
+        self.assertAlmostEqual(data["totals"]["delta"], 2.0 - 151.0)
+
+    def test_merge_keeps_totals_invariant(self) -> None:
+        with self._fake_http():
+            merged = snapshot.movement(self.db, [self.character.id], mode="sell_avg", with_killmails=True)
+        plain = snapshot.movement(self.db, [self.character.id], mode="sell_avg", with_killmails=False)
+        self.assertAlmostEqual(merged["totals"]["delta"], plain["totals"]["delta"])
+        # 不合并时，船和装备是两行；合并后装备行消失、船行金额变大
+        self.assertIn(3, [r["type_id"] for r in plain["rows"]])
+        self.assertEqual(
+            merged["row_count"],
+            plain["row_count"] - 1,
+        )
+
+    def test_without_killmail_items_no_merge(self) -> None:
+        with self._fake_http(with_items=False):
+            data = snapshot.movement(self.db, [self.character.id], mode="sell_avg", with_killmails=True)
+        # 明细没取到装配时仍然挂 KM，但不吸收任何行
+        ship = next(r for r in data["rows"] if r["type_id"] == 1)
+        self.assertEqual(ship["killmail"]["fitted_count"], 0)
+        self.assertIn(3, [r["type_id"] for r in data["rows"] + data["price_only_rows"]])
+
+    def test_killmails_off_does_not_touch_network(self) -> None:
+        from app.services import killmail
+
+        with self.patch.object(killmail, "http_json", side_effect=AssertionError("不该联网")):
+            data = snapshot.movement(self.db, [self.character.id], mode="sell_avg", with_killmails=False)
+        self.assertNotIn("killmail_merged", data)
 
 
 if __name__ == "__main__":

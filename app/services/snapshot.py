@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Sequence
@@ -16,7 +17,9 @@ from typing import Any, Sequence
 from sqlalchemy import delete, false, func, select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.db import utcnow
+from app.services import killmail as km_service
 from app.models import (
     Asset,
     AssetSnapshot,
@@ -36,6 +39,8 @@ KEEP_DAYS = 3650
 # 明细保留期比汇总短得多：明细只用来回答「这次变动是哪几件东西」，
 # 几百个物品 × 每天一条，留太久会把库撑大，而没人会翻一年前的单件差异。
 DETAIL_KEEP_DAYS = 180
+
+log = logging.getLogger(__name__)
 
 
 def day_key(moment: datetime | None = None) -> datetime:
@@ -415,11 +420,158 @@ def _kind_label(quantity_prev: int, quantity_cur: int) -> str:
     return "仅价格变化"
 
 
+def _snapshot_moment(db: Session, day: datetime, mode: str, character_ids: Sequence[int]) -> datetime:
+    """那个快照实际是什么时候记的；取不到就退回当天 00:00。"""
+    stmt = select(func.max(AssetSnapshot.created_at)).where(
+        AssetSnapshot.day == day, AssetSnapshot.mode == mode
+    )
+    if character_ids:
+        stmt = stmt.where(AssetSnapshot.character_id.in_(list(character_ids)))
+    moment = db.scalar(stmt)
+    return moment if isinstance(moment, datetime) else day
+
+
+def movement_window(
+    db: Session, character_ids: Sequence[int] | None, mode: str
+) -> tuple[datetime | None, datetime | None]:
+    """变动明细比较的窗口：(上一次快照时刻, 这次快照时刻)。
+
+    和 `movement()` 用的是同一套「最近两个有快照的日子」，取不到就返回 (None, None)，
+    调用方据此给出「攒够两天再看」的提示，而不是拿今天凑数。
+    """
+    ids = list(character_ids or [])
+    day_stmt = select(AssetSnapshot.day).where(AssetSnapshot.mode == mode)
+    if ids:
+        day_stmt = day_stmt.where(AssetSnapshot.character_id.in_(ids))
+    days = list(
+        db.scalars(day_stmt.group_by(AssetSnapshot.day).order_by(AssetSnapshot.day.desc()).limit(2))
+    )
+    if len(days) < 2:
+        return None, None
+    return (
+        _snapshot_moment(db, days[1], mode, ids),
+        _snapshot_moment(db, days[0], mode, ids),
+    )
+
+
+def _merge_ship_losses(
+    db: Session,
+    rows: list[dict[str, Any]],
+    character_ids: list[int],
+    mode: str,
+    since: datetime,
+    until: datetime,
+) -> int:
+    """把「被击毁的船 + 船上装配」合并成一行，并挂上 KM。
+
+    只看数量减少的舰船行；KM 里的装配清单按 type_id 找同类负变动行（同一角色），
+    把金额和数量搬进舰船行、原行删掉——**只是搬家，合计不变**，所以明细加总
+    仍然等于卡片上的总额差。
+    """
+    ship_rows = [
+        row for row in rows
+        if row.get("category") == "Ship" and row["quantity_delta"] < 0
+    ]
+    if not ship_rows:
+        return 0
+    # 不传角色集合表示「全部角色」（脚本/调度器路径），这里从结果行反推，
+    # 否则会把「没有角色过滤」误判成「没有角色」，合并永远不触发。
+    if not character_ids:
+        character_ids = sorted({row["character_id"] for row in rows})
+
+    characters = list(db.scalars(select(Character).where(Character.id.in_(character_ids))))
+    since_moment = _snapshot_moment(db, since, mode, character_ids)
+    until_moment = _snapshot_moment(db, until, mode, character_ids)
+    try:
+        km_service.sync_losses(db, characters, since_moment, until_moment)
+        losses = km_service.losses_in_window(db, character_ids, since_moment, until_moment)
+    except Exception as exc:  # noqa: BLE001  取不到 KM 只是少个链接
+        log.warning("KM 合并跳过：%s", exc)
+        return 0
+
+    used: set[int] = set()
+    absorbed_ids: set[int] = set()
+    merged = 0
+
+    for ship in ship_rows:
+        candidates = [
+            loss for loss in losses
+            if loss.character_id == ship["character_id"]
+            and loss.ship_type_id == ship["type_id"]
+            and loss.killmail_id not in used
+        ]
+        if not candidates:
+            continue
+        loss = candidates[0]
+        used.add(loss.killmail_id)
+        try:
+            fitted = json.loads(loss.fitted_json or "[]")
+        except ValueError:
+            fitted = []
+
+        moved_value = 0.0
+        moved_units = 0
+        for item in fitted:
+            remaining = int(item.get("quantity") or 0)
+            type_id = int(item.get("type_id") or 0)
+            if remaining <= 0 or not type_id:
+                continue
+            for row in rows:
+                if remaining <= 0:
+                    break
+                if row is ship or id(row) in absorbed_ids:
+                    continue
+                if row["character_id"] != ship["character_id"] or row["type_id"] != type_id:
+                    continue
+                # 只吸收同一地点的行：货柜/别处仓库里的同型装备不是这条船的装配
+                if row.get("root_location_id") != ship.get("root_location_id"):
+                    continue
+                if row["quantity_delta"] >= 0:
+                    continue
+                capacity = abs(row["quantity_delta"])
+                take = min(remaining, capacity)
+                if take <= 0:
+                    continue
+                share = take / capacity
+                part_delta = row["delta"] * share
+                ship["delta"] += part_delta
+                ship["value_prev"] += row["value_prev"] * share
+                ship["value_cur"] += row["value_cur"] * share
+                # 不动船的「数量」列：装备件数和船不是同一个计量单位，
+                # 合并件数只会让「25→5」这种数字看起来像亏了 20 条船
+                row["delta"] -= part_delta
+                row["quantity_delta"] += take
+                row["quantity_cur"] = row["quantity_prev"] + row["quantity_delta"]
+                moved_value += part_delta
+                moved_units += take
+                remaining -= take
+                if abs(row["quantity_delta"]) < 1e-9:
+                    absorbed_ids.add(id(row))
+
+        ship["killmail"] = {
+            "id": loss.killmail_id,
+            "url": loss.url,
+            "time": loss.killed_at.isoformat(timespec="seconds"),
+            "total_value": loss.total_value,
+            "fitted_count": moved_units,
+            "fitted_value": moved_value,
+        }
+        ship["fitted_value"] = moved_value
+        ship["fitted_count"] = moved_units
+        ship["kind"] = "舰船损失"
+        merged += 1
+
+    if absorbed_ids:
+        rows[:] = [row for row in rows if id(row) not in absorbed_ids]
+    return merged
+
+
 def movement(
     db: Session,
     character_ids: Sequence[int] | None = None,
     mode: str | None = None,
     limit: int = 200,
+    with_killmails: bool | None = None,
 ) -> dict[str, Any]:
     """【较上次】卡片点开后看到的明细：哪几件东西让资产变了多少。
 
@@ -450,7 +602,9 @@ def movement(
         "since": days[1].strftime("%Y-%m-%d") if len(days) > 1 else None,
         "until": days[0].strftime("%Y-%m-%d") if days else None,
         "rows": [],
+        "price_only_rows": [],
         "row_count": 0,
+        "price_only_count": 0,
         "limit": limit,
         "detail_available": False,
         "note": None,
@@ -541,7 +695,9 @@ def movement(
                 "owner": owners.get(character_id, ""),
                 "type_id": type_id,
                 "name": name,
+                "category": category,
                 "category_label": zh_category(category),
+                "root_location_id": location_id,
                 "location": places.get(location_id) or (
                     f"地点 #{location_id}" if location_id else "未知地点"
                 ),
@@ -559,9 +715,24 @@ def movement(
             }
         )
 
+    # 舰船损失：把这条船的装配并进船的损失行，并挂 KM 链接
+    if with_killmails is None:
+        with_killmails = settings.killmail_enabled
+    if with_killmails:
+        merged = _merge_ship_losses(db, rows, character_ids=ids, mode=mode, since=prev_day, until=cur_day)
+        if merged:
+            result["killmail_merged"] = merged
+
     rows.sort(key=lambda row: (abs(row["delta"]), abs(row["quantity_delta"])), reverse=True)
+
+    # 「仅价格变化」单独一栏：持仓没动、只是行情变了，默认不该抢走注意力。
+    # 金额合计仍按**全部**行统计，所以折叠与否都不影响和卡片对账。
+    quantity_rows = [row for row in rows if row["kind"] != "仅价格变化"]
+    price_only_rows = [row for row in rows if row["kind"] == "仅价格变化"]
     result["row_count"] = len(rows)
-    result["rows"] = rows[:limit]
+    result["price_only_count"] = len(price_only_rows)
+    result["rows"] = quantity_rows[:limit]
+    result["price_only_rows"] = price_only_rows[:limit]
 
     def wallet_total(day: datetime) -> float | None:
         stmt = select(func.sum(AssetSnapshot.wallet_balance), func.count(AssetSnapshot.wallet_balance)).where(
@@ -656,6 +827,7 @@ __all__ = [
     "SnapshotResult",
     "category_delta",
     "movement",
+    "movement_window",
     "day_key",
     "history",
     "take",

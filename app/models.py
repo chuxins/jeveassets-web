@@ -237,6 +237,40 @@ class AssetSnapshot(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class KillmailLoss(Base):
+    """缓存到的舰船损失（KM）：把「船 + 装配」这层信息带进资产变动明细。
+
+    资产快照明细是按「物品 × 地点」聚合的，丢掉了 parent/root 关系，
+    所以光看快照无法判断某件装备是不是装在丢失的那条船上。KM 正好给出了
+    这条船和它的装配清单（victim.items），用它把装备并进舰船损失行。
+
+    `fitted_json` 只留装配槽位里的物品：[{"type_id": 3041, "quantity": 1, "family": "HiSlot"}]，
+    Cargo / Hangar（货舱和机库）不算「装配」，不参与合并。
+    """
+
+    __tablename__ = "killmail_losses"
+    __table_args__ = (
+        UniqueConstraint("killmail_id", name="uq_killmail_id"),
+        Index("ix_killmail_char_time", "character_id", "killed_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # 本地角色主键（characters.id），比对时直接用，不必再查 ESI id
+    character_id: Mapped[int] = mapped_column(
+        ForeignKey("characters.id", ondelete="CASCADE"), index=True
+    )
+    esi_character_id: Mapped[int] = mapped_column(BigInteger)
+    killmail_id: Mapped[int] = mapped_column(BigInteger)
+    killmail_hash: Mapped[str] = mapped_column(String(64), default="")
+    ship_type_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    killed_at: Mapped[datetime] = mapped_column(DateTime)
+    solar_system_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    total_value: Mapped[float] = mapped_column(Double, default=0.0)
+    fitted_json: Mapped[str] = mapped_column(Text, default="[]")
+    url: Mapped[str] = mapped_column(String(255), default="")
+    fetched_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 class AssetSnapshotItem(Base):
     """快照明细：按「角色 × 天 × 估值模式 × 物品 × 地点」聚合的数量与估值。
 

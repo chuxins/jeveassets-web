@@ -248,9 +248,69 @@ def _kickoff_refresh(character_id: int, db: Session) -> None:
         log.warning("授权后触发补抓失败（不影响登录）：%s", exc)
 
 
+def _ensure_demo_data(db: Session) -> None:
+    """演示登录前的数据准备：**只有空库才灌演示资产**。
+
+    已经有真实角色的库再灌一遍，既没意义，也会把演示角色（Demo Trader）
+    混进用户自己的角色列表里；本机这种批量写入不稳的机器上还会直接 500。
+    """
+    from sqlalchemy import func, select
+
+    from app.models import Character
+
+    if db.scalar(select(func.count()).select_from(Character)):
+        log.info("演示登录：库里已有角色，跳过演示数据")
+        return
+    mock.seed(db)
+
+
 def _login_fail(message: str) -> RedirectResponse:
     """登录失败一律回首页带上原因，前端在登录卡片上显示，不甩 500 白页。"""
     return RedirectResponse(f"/?login_error={quote(message)}", status_code=302)
+
+
+def _demo_login_target(db: Session) -> tuple[User, str]:
+    """演示登录登成谁、用哪台设备。
+
+    单操作者工具：本地库里的角色都属于 operator，而角色是按设备隔离的。
+    照搬「新建一个 demo 用户 + 新设备」会出现「登录成功但一个角色都看不到」，
+    所以这里沿用已有角色的用户与设备；没有既有角色（空库）才落到 demo 用户上。
+
+    设备的选取顺序：该用户角色上已有的 device_id → 新建一个。
+    选出来的设备同时用于认领 device_id 为空的孤儿角色（真实授权回调里也是这么认领的）。
+    """
+    from collections import Counter
+
+    from sqlalchemy import select
+
+    from app.models import Character
+    from app.security import new_device_id
+
+    characters = list(
+        db.scalars(select(Character).order_by(Character.user_id, Character.id))
+    )
+    if characters:
+        owner_id = Counter(c.user_id for c in characters).most_common(1)[0][0]
+        user = db.get(User, owner_id)
+        if user is not None:
+            known = Counter(c.device_id for c in characters if c.user_id == owner_id and c.device_id)
+            device_id = known.most_common(1)[0][0] if known else new_device_id()
+            for character in characters:
+                if character.user_id == owner_id and not character.device_id:
+                    character.device_id = device_id
+            db.commit()
+            return user, device_id
+
+    user = mock.demo_user(db)
+    device_id = new_device_id()
+    for character in characters:
+        if not character.device_id:
+            character.device_id = device_id
+    for character in db.scalars(select(Character).where(Character.user_id == user.id)):
+        if not character.device_id:
+            character.device_id = device_id
+    db.commit()
+    return user, device_id
 
 
 @router.post("/auth/mock")
@@ -261,15 +321,17 @@ def mock_login(
 ) -> Response:
     if not settings.mock_mode:
         raise HTTPException(status_code=403, detail="Mock 模式未开启")
-    mock.seed(db)
-    user = mock.demo_user(db)
+    _ensure_demo_data(db)
+    user, device_id = _demo_login_target(db)
     response = Response(
         content=json.dumps(
             {"ok": True, "user": user.display_name, "user_id": user.id}, ensure_ascii=False
         ),
         media_type="application/json",
     )
-    issue_session(response, request, db, user, jeve_device)
+    # raw_device 传 None：演示登录要把 cookie 固定成本次选中的设备，
+    # 否则浏览器里旧的 device cookie 和会话对不上，会被判「设备不匹配」踢回登录页
+    issue_session(response, request, db, user, None, device_id=device_id)
     return response
 
 

@@ -107,6 +107,8 @@ function showLogin(hint = "") {
   $("app").hidden = true;
   $("charCards").hidden = true;
   $("btnAddCharacter").hidden = true;
+  // 演示登录按钮是否出现由 probeLoginOptions 按 mock_mode 决定，先收起来
+  $("btnMockLogin").hidden = true;
   if (hint) $("loginHint").textContent = hint;
 }
 
@@ -121,8 +123,30 @@ async function probeLoginOptions() {
     $("loginHint").textContent = health.mock_mode
       ? "未登录 · Mock 模式（可直接用演示数据）"
       : "未登录 · 需要 EVE 角色授权";
+    // 后端开了 MOCK_MODE 才给「演示登录」，否则按钮点了也是 403
+    $("btnMockLogin").hidden = !health.mock_mode;
   } catch (_) {
     /* 探测失败就按默认显示 */
+  }
+}
+
+/**
+ * 演示登录：POST /auth/mock 建一个本地会话，然后重载页面走正常 boot。
+ *
+ * 只在后端 MOCK_MODE=1 时可用（否则 403）。它跟真实授权的区别仅仅是
+ * 不经过 EVE SSO——会话、设备绑定、角色过滤走的都是同一套代码，所以
+ * 本地点出来的界面和线上一致。
+ */
+async function doMockLogin() {
+  const btn = $("btnMockLogin");
+  if (btn) btn.disabled = true;
+  try {
+    await api("/auth/mock", { method: "POST" });
+    // 会话是 cookie，重载后由 boot() 重新拉 /api/me，比手工补状态干净
+    if (typeof location.reload === "function") location.reload();
+  } catch (err) {
+    if (btn) btn.disabled = false;
+    $("loginHint").textContent = `演示登录失败：${err.message || err}`;
   }
 }
 
@@ -1757,13 +1781,15 @@ async function openMovement() {
   const data = body.data || {};
   const totals = data.totals || {};
   const rows = data.rows || [];
+  // 持仓没变、只有行情变动的行单独一栏，默认折叠
+  const priceRows = data.price_only_rows || [];
 
   const signed = (v) => `${v >= 0 ? "+" : ""}${fmtNum(v)}`;
   const tone = (v) => (v >= 0 ? "mv-up" : "mv-down");
   const cell = (v, text) => `<span class="${tone(v)}">${text}</span>`;
 
   // 多角色才需要「角色」列；单角色时这一列全是同一个名字，纯占地方
-  const owners = new Set(rows.map((r) => r.owner).filter(Boolean));
+  const owners = new Set([...rows, ...priceRows].map((r) => r.owner).filter(Boolean));
   const showOwner = owners.size > 1;
 
   const facts = data.detail_available
@@ -1783,28 +1809,22 @@ async function openMovement() {
     ? `<p class="modal-note">${escapeHtml(data.note)}</p>`
     : "";
 
-  const table = rows.length
-    ? `<div class="modal-scroll">
-         <table class="journal-table">
-           <thead>
-             <tr>
-               <th>物品</th>
-               ${showOwner ? "<th>角色</th>" : ""}
-               <th>地点</th>
-               <th class="num">数量</th>
-               <th class="num">估值</th>
-               <th class="num">变动</th>
-               <th>原因</th>
-             </tr>
-           </thead>
-           <tbody>
-             ${rows
-               .map(
-                 (r) => `<tr>
+  // 舰船损失：名字后面挂 KM 链接，原因里补一句「含装配 N 件」
+  const kmCell = (r) =>
+    r.killmail && r.killmail.url
+      ? ` <a class="mv-km" href="${escapeHtml(r.killmail.url)}" target="_blank" rel="noreferrer noopener"
+             title="killmail #${r.killmail.id}${r.killmail.time ? ` · ${r.killmail.time}` : ""}">KM</a>`
+      : "";
+  const fittedNote = (r) =>
+    r.killmail && r.killmail.fitted_count
+      ? `<small class="muted">含装配 ${r.killmail.fitted_count} 件 · ${signed(r.killmail.fitted_value || 0)}</small>`
+      : "";
+
+  const rowHtml = (r, withOwner) => `<tr>
                    <td>${escapeHtml(r.name)}${
                      r.category_label ? `<small class="mv-kind">${escapeHtml(r.category_label)}</small>` : ""
-                   }</td>
-                   ${showOwner ? `<td>${escapeHtml(r.owner || "—")}</td>` : ""}
+                   }${kmCell(r)}</td>
+                   ${withOwner ? `<td>${escapeHtml(r.owner || "—")}</td>` : ""}
                    <td class="muted">${escapeHtml(r.location || "—")}</td>
                    <td class="num">${
                      r.quantity_delta
@@ -1817,33 +1837,146 @@ async function openMovement() {
                        : fmtNum(r.value_cur)
                    }</td>
                    <td class="num">${cell(r.delta, signed(r.delta))}</td>
-                   <td><span class="mv-kind">${escapeHtml(r.kind)}</span>${
-                     // 数量没变却变了价：只有这种行才需要单独标注价格影响
+                   <td><button type="button" class="mv-kind mv-explain"
+                               data-type="${r.type_id}" data-char="${r.character_id}"
+                               title="点击查看这件物品的去向">${escapeHtml(r.kind)}</button>${
                      r.kind === "仅价格变化" ? "" : ` <small class="muted">价 ${signed(r.price_effect)}</small>`
-                   }</td>
-                 </tr>`
-               )
-               .join("")}
-           </tbody>
+                   }${fittedNote(r)}</td>
+                 </tr>`;
+
+  const tableHead = (withOwner) => `<thead>
+             <tr>
+               <th>物品</th>
+               ${withOwner ? "<th>角色</th>" : ""}
+               <th>地点</th>
+               <th class="num">数量</th>
+               <th class="num">估值</th>
+               <th class="num">变动</th>
+               <th>原因</th>
+             </tr>
+           </thead>`;
+
+  // 主表：持仓真的动了（数量增减 / 新增 / 清空）
+  const table = rows.length
+    ? `<div class="modal-scroll">
+         <table class="journal-table">
+           ${tableHead(showOwner)}
+           <tbody>${rows.map((r) => rowHtml(r, showOwner)).join("")}</tbody>
          </table>
        </div>
        ${
-         data.row_count > rows.length
-           ? `<p class="modal-note">只显示变动最大的 ${rows.length} 项（共 ${data.row_count} 项）</p>`
+         data.row_count > rows.length + priceRows.length
+           ? `<p class="modal-note">只显示变动最大的 ${rows.length + priceRows.length} 项（共 ${data.row_count} 项）</p>`
            : ""
        }`
     : "";
+
+  // 折叠区：持仓没动、纯粹行情变动的行。默认收起，避免把真正的买卖操作淹掉。
+  const priceTotal = priceRows.reduce((sum, r) => sum + (r.delta || 0), 0);
+  const priceBox = priceRows.length
+    ? `<button class="mv-toggle" type="button">
+         ${data.price_only_count > priceRows.length
+           ? `仅价格变化 ${priceRows.length} / ${data.price_only_count} 项`
+           : `仅价格变化 ${priceRows.length} 项`}
+         · 合计 <span class="${tone(priceTotal)}">${signed(priceTotal)}</span>
+       </button>
+       <div class="mv-price-only" hidden>
+         <div class="modal-scroll">
+           <table class="journal-table">
+             ${tableHead(showOwner)}
+             <tbody>${priceRows.map((r) => rowHtml(r, showOwner)).join("")}</tbody>
+           </table>
+         </div>
+         <p class="modal-note">这些物品持仓数量没变，估值变化来自行情；已计入上方的资产变动合计。</p>
+       </div>`
+    : "";
+
+  const emptyHint =
+    !rows.length && priceRows.length
+      ? `<p class="modal-note">这段时间持仓没有增减，资产变动全部来自价格波动。</p>`
+      : "";
 
   await showModal({
     title:
       data.since && data.until
         ? `资产变动明细 · ${data.since} → ${data.until}`
         : "资产变动明细",
-    html: `${facts}${note}${table}`,
+    html: `${facts}${note}${emptyHint}${table}${priceBox}
+      <div class="mv-explain-out" hidden></div>`,
     confirmText: "关闭",
     cancelText: "",
     wide: true,
+    // 折叠区自己管开关：不重新拉接口，就地展开/收起
+    onOpen: (host) => {
+      const toggle = host.querySelector(".mv-toggle");
+      const box = host.querySelector(".mv-price-only");
+      if (toggle && box) {
+        toggle.addEventListener("click", () => {
+          box.hidden = !box.hidden;
+          toggle.classList.toggle("open", !box.hidden);
+        });
+      }
+      // 原因标签：点开在下方展开这件物品的去向证据
+      const panel = host.querySelector(".mv-explain-out");
+      for (const btn of host.querySelectorAll(".mv-explain")) {
+        btn.addEventListener("click", () => {
+          loadExplain(panel, btn.dataset.type, btn.dataset.char).catch((err) =>
+            pushLog("error", String(err.message || err))
+          );
+        });
+      }
+    },
   });
+}
+
+/** 去向证据的置信度配色 */
+const EXPLAIN_TONE = { 高: "high", 中: "mid", 低: "low" };
+
+function renderExplain(panel, data) {
+  if (!panel) return;
+  const signals = data.signals || [];
+  const head = `<h4 class="mv-explain-title">去向 · ${escapeHtml(data.name || "")}
+      <small class="muted">${escapeHtml(data.since || "")} → ${escapeHtml(data.until || "")}</small></h4>`;
+  if (!signals.length) {
+    panel.innerHTML = `${head}<p class="modal-note">
+      没有任何记录能对上这件物品：可能还没结算、被丢弃、或者相关数据（合同/流水）还没抓到。
+    </p>`;
+    return;
+  }
+  panel.innerHTML = `${head}<ul class="mv-signals">${signals
+    .map(
+      (signal) => `<li>
+        <span class="mv-conf mv-conf-${EXPLAIN_TONE[signal.confidence] || "low"}">${escapeHtml(signal.confidence)}</span>
+        <b>${escapeHtml(signal.label)}</b>
+        <span class="muted">${escapeHtml(signal.summary)}</span>
+        ${
+          signal.details && signal.details.length
+            ? `<ul class="mv-signal-detail">${signal.details
+                .map(
+                  (row) => `<li>${
+                    row.link
+                      ? `<a href="${escapeHtml(row.link)}" target="_blank" rel="noreferrer noopener">${escapeHtml(row.text)}</a>`
+                      : escapeHtml(row.text)
+                  }</li>`
+                )
+                .join("")}</ul>`
+            : ""
+        }
+      </li>`
+    )
+    .join("")}</ul>
+    <p class="modal-note">「高」= 数据里直接写了这件物品；「中」/「低」只是同期发生，不能当成原因。</p>`;
+}
+
+/** 点【原因】标签：拉这件物品的去向证据 */
+async function loadExplain(panel, typeId, characterId) {
+  if (!panel) return;
+  panel.hidden = false;
+  panel.innerHTML = `<p class="modal-note">正在查这件物品的去向…</p>`;
+  const params = new URLSearchParams({ type_id: String(typeId), mode: state.mode });
+  if (characterId) params.set("character_id", String(characterId));
+  const body = await api("/api/snapshots/movement/explain?" + params.toString());
+  renderExplain(panel, body.data || {});
 }
 
 /** 用 SVG 手绘折线：净值主图 + 资产/现金辅助线。零依赖，hover 提示挂 <title>。 */
@@ -2059,6 +2192,9 @@ function bind() {
     openDevices().catch((err) => pushLog("error", String(err.message || err)))
   );
   on("btnLogout", "click", doLogout);
+  on("btnMockLogin", "click", () =>
+    doMockLogin().catch((err) => pushLog("error", String(err.message || err)))
+  );
   on("btnUpdate", "click", triggerUpdate);
   on("btnCloseLog", "click", () => {
     $("logPanel").hidden = true;

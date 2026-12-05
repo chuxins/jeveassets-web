@@ -52,6 +52,7 @@ def snapshot_movement(
     character_id: int | None = None,
     mode: str = valuation.DEFAULT_MODE,
     limit: int = 200,
+    killmails: bool = True,
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -64,7 +65,39 @@ def snapshot_movement(
     ids = [c.id for c in characters]
     if mode not in valuation.PRICE_MODES:
         mode = valuation.DEFAULT_MODE
-    return {"data": snapshot_service.movement(db, ids, mode=mode, limit=limit)}
+    # killmails=0 时不查 KM：舰船损失就只显示成普通清空，也不会打网络
+    return {
+        "data": snapshot_service.movement(
+            db, ids, mode=mode, limit=limit, with_killmails=killmails
+        )
+    }
+
+
+@router.get("/snapshots/movement/explain")
+def movement_explain(
+    type_id: int,
+    character_id: int | None = None,
+    mode: str = valuation.DEFAULT_MODE,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """正文里点【原因】标签：这件物品的去向证据。
+
+    每条证据带置信度——合同/KM 是「高」（数据里直接写了这件物品），
+    同账号内转移是「中」，市场与钱包流水是「低」（流水不带物品类型）。
+    """
+    from fastapi import HTTPException
+
+    from app.services.explain import explain_item
+
+    characters = resolve_character_scope(db, user, character_id)
+    ids = [c.id for c in characters]
+    if mode not in valuation.PRICE_MODES:
+        mode = valuation.DEFAULT_MODE
+    since, until = snapshot_service.movement_window(db, ids, mode)
+    if since is None or until is None:
+        raise HTTPException(status_code=400, detail="至少要有两天快照才能查去向")
+    return {"data": explain_item(db, ids, int(type_id), since, until)}
 
 
 @router.post("/snapshots")
