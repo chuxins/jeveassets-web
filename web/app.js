@@ -1741,6 +1741,15 @@ async function showContractItems(contractId) {
   });
 }
 
+/** 当前角色卡的名字：「全部角色」或具体角色名，用于把口径写清楚 */
+function currentCardLabel() {
+  if (!state.characterId) return "全部角色";
+  const hit = (state.me?.characters || []).find(
+    (c) => String(c.id) === String(state.characterId)
+  );
+  return hit ? hit.name : "当前角色";
+}
+
 // ---------- 趋势 ----------
 async function loadTrend() {
   const params = new URLSearchParams({ days: String(state.trendDays), mode: state.mode });
@@ -1748,8 +1757,16 @@ async function loadTrend() {
   let body;
   try {
     body = await api("/api/snapshots?" + params.toString());
-  } catch (_) {
+  } catch (err) {
     $("trendPanel").hidden = true;
+    // 关键：切了角色卡之后这个请求失败，绝不能把上一个角色的数字留在卡片上
+    state.trend = null;
+    $("statChange").textContent = "—";
+    $("statChange").className = "";
+    $("statChangeSub").textContent = `${currentCardLabel()} · 趋势加载失败`;
+    $("cardChange").classList.remove("up");
+    $("cardChange").classList.remove("down");
+    pushLog("error", `趋势加载失败：${err.message || err}`);
     return;
   }
   const data = body.data || {};
@@ -1922,8 +1939,8 @@ async function openMovement() {
   await showModal({
     title:
       data.since && data.until
-        ? `资产变动明细 · ${data.since} → ${data.until}`
-        : "资产变动明细",
+        ? `资产变动明细 · ${currentCardLabel()} · ${data.since} → ${data.until}`
+        : `资产变动明细 · ${currentCardLabel()}`,
     html: `${facts}${note}${emptyHint}${table}${priceBox}
       <div class="mv-explain-out" hidden></div>`,
     confirmText: "关闭",

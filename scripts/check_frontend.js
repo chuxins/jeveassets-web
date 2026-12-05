@@ -1130,6 +1130,48 @@ async function runChecks() {
     }
   }
 
+  // 角色卡 → 资产变动只看这张卡：趋势请求、明细请求都要带 character_id
+  {
+    const box = store.get("charCards");
+    const cards = box ? box.querySelectorAll(".char-card") : [];
+    const target = cards[1]; // 第 0 张是「全部角色」
+    if (target && target._handlers && target._handlers.click) {
+      target._handlers.click();
+      await wait(150);
+      const snapCall = [...fetchCalls].reverse().find((u) => u.includes("/api/snapshots?"));
+      const cardId = target.dataset.cid;
+      const snapScoped = Boolean(snapCall) && snapCall.includes(`character_id=${cardId}`);
+      checks.push([
+        "趋势跟随角色卡",
+        snapScoped,
+        snapScoped ? `快照请求带 character_id=${cardId}` : `快照请求没带角色：${snapCall || "无"}`,
+      ]);
+
+      // 再开一次明细，确认弹窗口径也只看这张卡，并在标题写明角色名
+      const changeCard = store.get("cardChange");
+      if (changeCard && changeCard._handlers && changeCard._handlers.click) {
+        changeCard._handlers.click();
+        await wait(120);
+        const moveCall = [...fetchCalls].reverse().find((u) => u.includes("/api/snapshots/movement?"));
+        const moveScoped = Boolean(moveCall) && moveCall.includes(`character_id=${cardId}`);
+        checks.push([
+          "明细跟随角色卡",
+          moveScoped,
+          moveScoped ? `明细请求带 character_id=${cardId}` : `明细请求没带角色：${moveCall || "无"}`,
+        ]);
+        const host = store.get("modalHost");
+        const title = host ? String(host.innerHTML || "") : "";
+        const titled = title.includes("资产变动明细") && title.includes("tester");
+        checks.push(["明细标题标出角色卡", titled, titled ? "标题含角色名" : "标题没写角色"]);
+        const closeBtn = store.get("modalOk");
+        if (closeBtn && closeBtn._handlers && closeBtn._handlers.click) closeBtn._handlers.click();
+        await wait(30);
+      }
+    } else {
+      checks.push(["趋势跟随角色卡", false, "角色卡没绑定点击"]);
+    }
+  }
+
   // 演示登录：只在 mock_mode 时按需生成，点了发 POST /auth/mock
   {
     const before = document.getElementById("btnMockLogin");
