@@ -78,6 +78,17 @@ class Settings(BaseSettings):
     # 深渊突变件（tech=Abyssal）：每件属性都不同，没有可比市价
     no_fallback_techs: str = "Abyssal"
 
+    # 卖价缺失时，允许用「同档买价」代替 SDE 底价的品类。
+    #
+    # 只给原料/消耗品开这个口子：矿石、材料这类东西经常只有买单没有卖单，
+    # 而 SDE 底价对它们完全失真（克里石底价 399,926，真实买价 201）。
+    # 舰船/建筑不在此列——昂贵的船只有低买价挂单时（冥府级买价 9.2 亿、
+    # 底价 200 亿），用买价会把资产严重低估。
+    buy_fallback_categories: str = (
+        "Asteroid,Material,Commodity,Charge,Drone,Reaction,"
+        "Planetary Commodities,Planetary Resources,Planetary Industry"
+    )
+
     # --- 舰船损失（KM）---
     # 明细里把「被击毁的船 + 装配」合并成一行并附 KM 链接；关掉就只剩船本身的清空记录
     killmail_enabled: bool = True

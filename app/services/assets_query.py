@@ -44,36 +44,97 @@ def _source_priority():
     )
 
 
+# 卖价缺失时先退到同档买价，再退 SDE 底价。
+#
+# 只挂买单、没有卖单的东西（新矿石、回收料、冷门杂货）在 sell_* 模式下取不到价，
+# 直接跌到 SDE 底价会离谱——实测 克里石（4级）底价 399,926，而真实买单价只有 201，
+# 3265 单位因此被估成 13 亿（实际约 65 万）。同档买价才是「现在能卖掉的价格」。
+SELL_TO_BUY_MODE = {
+    "sell_max": "buy_max",
+    "sell_avg": "buy_avg",
+    "sell_median": "buy_median",
+    "sell_pct": "buy_pct",
+}
+
+
+def _mode_price_scalar(mode: str, item_type, sources: Sequence[str] | None = None):
+    it = item_type
+    stmt = select(Price.price).where(Price.type_id == it.type_id, Price.mode == mode)
+    if sources:
+        stmt = stmt.where(Price.source.in_(tuple(sources)))
+    return stmt.order_by(_source_priority(), Price.price.desc()).limit(1).scalar_subquery()
+
+
+def _mode_source_scalar(mode: str, item_type, sources: Sequence[str] | None = None):
+    it = item_type
+    stmt = select(Price.source).where(Price.type_id == it.type_id, Price.mode == mode)
+    if sources:
+        stmt = stmt.where(Price.source.in_(tuple(sources)))
+    return stmt.order_by(_source_priority(), Price.price.desc()).limit(1).scalar_subquery()
+
+
+def _buy_fallback_allowed(item_type):
+    """按品类判断是否允许用买价顶替（原料可以，舰船/建筑不行）。"""
+    return func.coalesce(item_type.category_name, "").in_(valuation.buy_fallback_category_list())
+
+
+def _sell_buy_chain(mode: str, item_type, build, sources: Sequence[str] | None = None):
+    """卖价 → 同档买价（可选限制来源）。
+
+    `prices` 表里还留着 `source='sde'` 的兜底行，所以「有没有 sell_avg」这个判断
+    本身不可靠：只要有一条 sde 卖价行，就会一直被当成「有卖价」，买价永远轮不到。
+    实测 克里石（4级）：sde 卖价行 399,926，真实买单价 201。
+    """
+    buy_mode = SELL_TO_BUY_MODE.get(mode)
+    primary = build(mode, item_type, sources)
+    if not buy_mode:
+        return primary
+    buy = build(buy_mode, item_type, sources)
+    # 原料/消耗品走买价；蓝图/深渊/杂项本来就不吃底价，真实买价当然可以用。
+    # 舰船/建筑不在此列——低买价挂单会把昂贵船体严重低估。
+    allowed = or_(_buy_fallback_allowed(item_type), _no_fallback_condition(item_type))
+    return case((allowed, func.coalesce(primary, buy)), else_=primary)
+
+
 def price_scalar(mode: str = valuation.DEFAULT_MODE, item_type=None):
-    """单值价格标量子查询：custom 优先，其次 market，最后 sde。
+    """单值价格标量子查询：市价卖价 → 市价买价 → 任意卖价（含 sde 兜底行）。
 
     item_type 可传别名——子查询里必须指向自己那份 item_types 关联，
     否则会把主查询的 ItemType 拖进来形成笛卡尔积（几十秒跑不完）。
     """
     it = ItemType if item_type is None else item_type
-    return (
-        select(Price.price)
-        .where(Price.type_id == it.type_id, Price.mode == mode)
-        .order_by(_source_priority(), Price.price.desc())
-        .limit(1)
-        .scalar_subquery()
+    return func.coalesce(
+        _sell_buy_chain(mode, it, _mode_price_scalar, MARKET_SOURCES),
+        _mode_price_scalar(mode, it),
     )
 
 
 def price_source_scalar(mode: str = valuation.DEFAULT_MODE, item_type=None):
     it = ItemType if item_type is None else item_type
-    full = (
-        select(Price.source)
-        .where(Price.type_id == it.type_id, Price.mode == mode)
-        .order_by(_source_priority(), Price.price.desc())
-        .limit(1)
-        .scalar_subquery()
+    chain = func.coalesce(
+        _sell_buy_chain(mode, it, _mode_source_scalar, MARKET_SOURCES),
+        _mode_source_scalar(mode, it),
     )
     return case(
-        # 没有市价 → no_market，前端显示「无市价」
-        (_no_fallback_condition(it), func.coalesce(market_source_scalar(mode, it), valuation.NO_MARKET_SOURCE)),
-        else_=full,
+        # 蓝图/深渊/杂项没有市价 → no_market，前端显示「无市价」
+        (
+            _no_fallback_condition(it),
+            func.coalesce(_sell_buy_chain(mode, it, _mode_source_scalar, MARKET_SOURCES),
+                          valuation.NO_MARKET_SOURCE),
+        ),
+        else_=chain,
     )
+
+
+def market_price_scalar(mode: str = valuation.DEFAULT_MODE, item_type=None):
+    """只取真实市价（custom / fuzzwork / janice），排除 prices 表里 source='sde' 的兜底行。"""
+    it = ItemType if item_type is None else item_type
+    return _sell_buy_chain(mode, it, _mode_price_scalar, MARKET_SOURCES)
+
+
+def market_source_scalar(mode: str = valuation.DEFAULT_MODE, item_type=None):
+    it = ItemType if item_type is None else item_type
+    return _sell_buy_chain(mode, it, _mode_source_scalar, MARKET_SOURCES)
 
 
 def _no_fallback_condition(item_type):
@@ -90,29 +151,6 @@ def _no_fallback_condition(item_type):
     if techs:
         conditions.append(func.coalesce(item_type.tech, "").in_(techs))
     return or_(*conditions) if conditions else false()
-
-
-def market_price_scalar(mode: str = valuation.DEFAULT_MODE, item_type=None):
-    """只取真实市价（custom / fuzzwork / janice），排除 prices 表里 source='sde' 的兜底行。"""
-    it = ItemType if item_type is None else item_type
-    return (
-        select(Price.price)
-        .where(Price.type_id == it.type_id, Price.mode == mode, Price.source.in_(MARKET_SOURCES))
-        .order_by(_source_priority(), Price.price.desc())
-        .limit(1)
-        .scalar_subquery()
-    )
-
-
-def market_source_scalar(mode: str = valuation.DEFAULT_MODE, item_type=None):
-    it = ItemType if item_type is None else item_type
-    return (
-        select(Price.source)
-        .where(Price.type_id == it.type_id, Price.mode == mode, Price.source.in_(MARKET_SOURCES))
-        .order_by(_source_priority(), Price.price.desc())
-        .limit(1)
-        .scalar_subquery()
-    )
 
 
 def unit_price_expr(mode: str = valuation.DEFAULT_MODE, item_type=None):

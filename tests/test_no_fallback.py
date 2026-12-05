@@ -102,6 +102,116 @@ class TestNoFallbackRule(unittest.TestCase):
             self.assertEqual(value_of(self.db, 777), 0.0)
 
 
+class TestSellBuyFallback(unittest.TestCase):
+    """只有买单、没有卖单时，先退同档买价，再退 SDE 底价。
+
+    实例：克里石（4级）Jita 只有买单 201 ISK，底价却是 399,926，
+    直接跌到 SDE 会把 3265 单位估成 13 亿（实际约 65 万）。
+    """
+
+    def setUp(self) -> None:
+        self.db = make_db()
+
+    def tearDown(self) -> None:
+        self.db.close()
+
+    def _add_with_buy_only(self, type_id: int = 81903, buy: float = 201.07,
+                           base: float = 399_926.0, category: str = "Asteroid",
+                           quantity: int = 3265):
+        self.db.add(ItemType(type_id=type_id, name="Kylixium IV-Grade", name_zh="克里石（4级）",
+                             category_name=category, base_price=base, volume=0.1))
+        self.db.add(Asset(character_id=1, item_id=900000 + type_id, type_id=type_id,
+                          location_id=60003760, root_location_id=60003760,
+                          quantity=quantity, depth=0))
+        self.db.add(Price(type_id=type_id, source="fuzzwork", location_type="region",
+                          location_id=10000002, mode="buy_avg", price=buy,
+                          buy_volume=637552, buy_orders=3))
+        self.db.commit()
+
+    def test_sell_missing_falls_back_to_buy(self) -> None:
+        self._add_with_buy_only()
+        # 3265 × 201.07 ≈ 656,494，而不是 3265 × 399,926 ≈ 13 亿
+        self.assertAlmostEqual(value_of(self.db, 81903), 3265 * 201.07, places=1)
+        self.assertEqual(source_of(self.db, 81903), "fuzzwork")
+
+    def test_sell_present_wins_over_buy(self) -> None:
+        self._add_with_buy_only(type_id=900001, buy=201.07, base=399_926.0, quantity=10)
+        self.db.add(Price(type_id=900001, source="fuzzwork", location_type="region",
+                          location_id=10000002, mode="sell_avg", price=250.0,
+                          sell_volume=100, sell_orders=2))
+        self.db.commit()
+        self.assertAlmostEqual(value_of(self.db, 900001), 10 * 250.0)
+
+    def test_no_sell_no_buy_still_uses_base_price(self) -> None:
+        self.db.add(ItemType(type_id=900002, name="普通矿石", category_name="Asteroid", base_price=50.0))
+        self.db.add(Asset(character_id=1, item_id=990002, type_id=900002,
+                          location_id=60003760, root_location_id=60003760, quantity=4, depth=0))
+        self.db.commit()
+        self.assertAlmostEqual(value_of(self.db, 900002), 200.0)
+
+    def test_no_sell_no_buy_blueprint_stays_no_market(self) -> None:
+        self.db.add(ItemType(type_id=900003, name="某蓝图", category_name="Blueprint",
+                             base_price=10_000_000_000))
+        self.db.add(Asset(character_id=1, item_id=990003, type_id=900003,
+                          location_id=60003760, root_location_id=60003760, quantity=1, depth=0))
+        self.db.commit()
+        self.assertEqual(value_of(self.db, 900003), 0.0)
+        self.assertEqual(source_of(self.db, 900003), valuation.NO_MARKET_SOURCE)
+
+    def test_blueprint_with_buy_only_uses_buy(self) -> None:
+        self._add_with_buy_only(type_id=900004, category="Blueprint", buy=5_000.0,
+                                base=10_000_000_000, quantity=2)
+        self.assertAlmostEqual(value_of(self.db, 900004), 10_000.0)
+
+    def test_sde_sell_row_does_not_block_buy_fallback(self) -> None:
+        """真实案例：prices 表里有 sde 的 sell_avg 行（399,926），真实买价只有 201。
+
+        如果只判断「有没有 sell_avg」，这条 sde 行会让买价永远轮不到，
+        克里石就一直被估成 13 亿。
+        """
+        self._add_with_buy_only()  # 克里石：buy_avg 201.07，无卖单
+        self.db.add(Price(type_id=81903, source="sde", location_type="region",
+                          location_id=0, mode="sell_avg", price=399_926.0))
+        self.db.commit()
+        self.assertAlmostEqual(value_of(self.db, 81903), 3265 * 201.07, places=1)
+        self.assertEqual(source_of(self.db, 81903), "fuzzwork")
+
+    def test_sde_sell_row_still_used_when_no_buy(self) -> None:
+        """连买价都没有时，仍然退回 sde 卖价行 / 底价，行为不变。"""
+        self.db.add(ItemType(type_id=900010, name="冷门杂货", category_name="Asteroid", base_price=9.0))
+        self.db.add(Asset(character_id=1, item_id=990010, type_id=900010,
+                          location_id=60003760, root_location_id=60003760, quantity=3, depth=0))
+        self.db.add(Price(type_id=900010, source="sde", location_type="region",
+                          location_id=0, mode="sell_avg", price=12.0))
+        self.db.commit()
+        self.assertAlmostEqual(value_of(self.db, 900010), 36.0)
+        self.assertEqual(source_of(self.db, 900010), "sde")
+
+    def test_expensive_ship_keeps_base_price_instead_of_low_buy(self) -> None:
+        """舰船不走买价回退：冥府级买价只有 9.2 亿，底价 200 亿，用买价会严重低估。"""
+        self.db.add(ItemType(type_id=22852, name="Nyx", name_zh="万古级",
+                             category_name="Ship", base_price=20_000_000_000))
+        self.db.add(Asset(character_id=1, item_id=992852, type_id=22852,
+                          location_id=60003760, root_location_id=60003760, quantity=1, depth=0))
+        self.db.add(Price(type_id=22852, source="fuzzwork", location_type="region",
+                          location_id=10000002, mode="buy_avg", price=925_206_666.67))
+        self.db.commit()
+        # 走 SDE 底价，而不是 9.25 亿的低买价
+        self.assertAlmostEqual(value_of(self.db, 22852), 20_000_000_000.0)
+
+    def test_buy_fallback_list_is_configurable(self) -> None:
+        self._add_with_buy_only(type_id=81904, quantity=10)
+        with patch.object(assets_query.valuation._settings, "buy_fallback_categories",
+                          "Ship", create=False):
+            # 品类不在名单里 → 回到 SDE 底价
+            self.assertAlmostEqual(value_of(self.db, 81904), 10 * 399_926.0)
+
+    def test_mode_mapping_covers_all_sell_modes(self) -> None:
+        for sell, buy in (("sell_max", "buy_max"), ("sell_avg", "buy_avg"),
+                          ("sell_median", "buy_median"), ("sell_pct", "buy_pct")):
+            self.assertEqual(assets_query.SELL_TO_BUY_MODE[sell], buy)
+
+
 class TestResolveUnitPrice(unittest.TestCase):
     def test_blueprint_skips_sde(self) -> None:
         price, source = valuation.resolve_unit_price(

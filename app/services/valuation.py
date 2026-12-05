@@ -34,6 +34,15 @@ def no_fallback_tech_list() -> list[str]:
     return [t.strip() for t in _settings.no_fallback_techs.split(",") if t.strip()]
 
 
+def buy_fallback_category_list() -> list[str]:
+    return [c.strip() for c in _settings.buy_fallback_categories.split(",") if c.strip()]
+
+
+def is_buy_fallback_category(category: str | None) -> bool:
+    """只有原料/消耗品允许「卖价缺失 → 用买价」（见配置说明）。"""
+    return (category or "") in buy_fallback_category_list()
+
+
 def is_no_fallback(category: str | None, tech: str | None = None) -> bool:
     """这个物品是否「没有市价就不估」（而不是拿 SDE 底价凑数）。"""
     if (category or "") in no_fallback_category_list():
