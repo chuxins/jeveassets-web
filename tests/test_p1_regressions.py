@@ -63,6 +63,34 @@ class P1Tests(unittest.TestCase):
         self.db.commit()
         self.assertEqual(_resolve(self.db, row.id, sign_device('d0'))[2], 'expired')
 
+    def test_mock_login_route_is_absent_when_mock_disabled(self):
+        """生产（MOCK_MODE=0）里这条路由根本不该注册，而不是回 403。"""
+        from fastapi import APIRouter
+
+        from app.api.routes import auth as auth_routes
+
+        def paths(router):
+            return {getattr(r, "path", "") for r in router.routes}
+
+        enabled = APIRouter()
+        auth_routes.register_mock_login(enabled, True)
+        self.assertIn("/auth/mock", paths(enabled))
+
+        disabled = APIRouter()
+        auth_routes.register_mock_login(disabled, False)
+        self.assertNotIn("/auth/mock", paths(disabled))
+
+    def test_demo_data_is_not_seeded_when_mock_disabled(self):
+        from unittest.mock import patch
+
+        from app.api.routes import auth as auth_routes
+        from app.services import mock
+
+        with patch.object(auth_routes.settings, "mock_mode", False), \
+                patch.object(mock, "seed") as seed:
+            auth_routes._ensure_demo_data(self.db)
+            seed.assert_not_called()
+
     def test_patch_blocks_other_device_even_when_no_visible_characters(self):
         self.login_override()
         url = f'/api/assets/{self.asset.id}'

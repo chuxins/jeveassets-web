@@ -107,8 +107,9 @@ function showLogin(hint = "") {
   $("app").hidden = true;
   $("charCards").hidden = true;
   $("btnAddCharacter").hidden = true;
-  // 演示登录按钮是否出现由 probeLoginOptions 按 mock_mode 决定，先收起来
-  $("btnMockLogin").hidden = true;
+  // 演示登录按钮按需创建：没创建过就没有可隐藏的元素
+  const mockBtn = $("btnMockLogin");
+  if (mockBtn) mockBtn.hidden = true;
   if (hint) $("loginHint").textContent = hint;
 }
 
@@ -123,11 +124,33 @@ async function probeLoginOptions() {
     $("loginHint").textContent = health.mock_mode
       ? "未登录 · Mock 模式（可直接用演示数据）"
       : "未登录 · 需要 EVE 角色授权";
-    // 后端开了 MOCK_MODE 才给「演示登录」，否则按钮点了也是 403
-    $("btnMockLogin").hidden = !health.mock_mode;
+    // 后端开了 MOCK_MODE 才生成「演示登录」；生产环境连按钮都不会出现
+    if (health.mock_mode) ensureMockLoginButton();
   } catch (_) {
     /* 探测失败就按默认显示 */
   }
+}
+
+/**
+ * 演示登录按钮：**按需创建**，不在 index.html 里。
+ *
+ * 生产（MOCK_MODE=0）后端不注册 /auth/mock，页面也不会渲染这个入口——
+ * 否则任何人打开首页都能看到一个「演示登录」按钮，哪怕点了没用。
+ */
+function ensureMockLoginButton() {
+  if ($("btnMockLogin")) return;
+  const bar = $("loginBar");
+  if (!bar) return;
+  const btn = document.createElement("button");
+  btn.id = "btnMockLogin";
+  btn.type = "button";
+  btn.className = "btn ghost";
+  btn.title = "用演示数据登录（不需要 EVE 授权）";
+  btn.textContent = "演示登录";
+  btn.addEventListener("click", () =>
+    doMockLogin().catch((err) => pushLog("error", String(err.message || err)))
+  );
+  bar.appendChild(btn);
 }
 
 /**
@@ -2192,9 +2215,6 @@ function bind() {
     openDevices().catch((err) => pushLog("error", String(err.message || err)))
   );
   on("btnLogout", "click", doLogout);
-  on("btnMockLogin", "click", () =>
-    doMockLogin().catch((err) => pushLog("error", String(err.message || err)))
-  );
   on("btnUpdate", "click", triggerUpdate);
   on("btnCloseLog", "click", () => {
     $("logPanel").hidden = true;

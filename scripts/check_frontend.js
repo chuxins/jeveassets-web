@@ -161,12 +161,19 @@ function makeEl(id) {
 }
 
 const store = new Map();
+const createdElements = [];
 for (const id of ids) store.set(id, makeEl(id));
 
 const document = {
   getElementById(id) {
     referencd.add(id);
     if (!store.has(id)) {
+      // 动态创建的元素（演示登录按钮就是）只能从创建列表里按 id 找回
+      const made = createdElements.find((el) => el.id === id);
+      if (made) {
+        store.set(id, made);
+        return made;
+      }
       // 可能是某段 innerHTML 动态生成的（弹窗就是），扫一遍
       for (const el of store.values()) {
         const markup = String(el.innerHTML || "");
@@ -202,7 +209,9 @@ const document = {
     },
   },
   createElement(tag) {
-    return makeEl(`new-${tag}`);
+    const el = makeEl(`new-${tag}`);
+    createdElements.push(el);
+    return el;
   },
   addEventListener(type, handler) {
     documentListeners[type] = handler;
@@ -699,7 +708,13 @@ for (const token of removed) {
   }
 }
 if (!html.includes("loginBar")) errors.push("缺少 loginBar（未登录提示条）");
-if (!html.includes("btnMockLogin")) errors.push("缺少 btnMockLogin（演示登录按钮）");
+// 演示入口不该写死在 HTML 里：生产页面不能出现这个按钮
+if (html.includes("btnMockLogin")) {
+  errors.push("index.html 里不该有 btnMockLogin（演示登录按钮应当按需生成）");
+}
+if (!js.includes("ensureMockLoginButton")) {
+  errors.push("app.js 缺少 ensureMockLoginButton（演示登录按需创建）");
+}
 if (!html.includes("btnAddCharacter")) errors.push("缺少 btnAddCharacter（添加角色按钮）");
 
 // ---- 6b. CSS 的 [hidden] 兜底 ----
@@ -1115,14 +1130,17 @@ async function runChecks() {
     }
   }
 
-  // 演示登录：默认隐藏，点了发 POST /auth/mock（mock 关闭时后端回 403）
+  // 演示登录：只在 mock_mode 时按需生成，点了发 POST /auth/mock
   {
-    const btn = store.get("btnMockLogin");
-    checks.push(["演示登录按钮", Boolean(btn), btn ? "存在" : "HTML 里没有 btnMockLogin"]);
+    const before = document.getElementById("btnMockLogin");
+    checks.push(["演示按钮默认不存在", !before, before ? "HTML 里已经写死了" : "按需创建"]);
+    vm.runInContext("ensureMockLoginButton()", sandbox);
+    const btn = document.getElementById("btnMockLogin");
+    checks.push(["演示按钮按需生成", Boolean(btn), btn ? "已创建" : "没创建"]);
     if (btn && btn._handlers && btn._handlers.click) {
       btn._handlers.click();
       await wait(60);
-      const posted = fetchMethods.some((m) => m.startsWith("POST") && m.includes("/auth/mock"));
+      const posted = fetchMethods.slice(-3).some((m) => m.startsWith("POST") && m.includes("/auth/mock"));
       checks.push(["演示登录请求", posted, posted ? "POST /auth/mock" : "没发请求"]);
     } else {
       checks.push(["演示登录请求", false, "按钮没绑定 click"]);

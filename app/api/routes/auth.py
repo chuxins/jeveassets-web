@@ -249,6 +249,8 @@ def _kickoff_refresh(character_id: int, db: Session) -> None:
 
 
 def _ensure_demo_data(db: Session) -> None:
+    if not settings.mock_mode:  # 双保险：关闭 Mock 时绝不写演示数据
+        return
     """演示登录前的数据准备：**只有空库才灌演示资产**。
 
     已经有真实角色的库再灌一遍，既没意义，也会把演示角色（Demo Trader）
@@ -313,7 +315,6 @@ def _demo_login_target(db: Session) -> tuple[User, str]:
     return user, device_id
 
 
-@router.post("/auth/mock")
 def mock_login(
     request: Request,
     db: Session = Depends(get_db),
@@ -333,6 +334,22 @@ def mock_login(
     # 否则浏览器里旧的 device cookie 和会话对不上，会被判「设备不匹配」踢回登录页
     issue_session(response, request, db, user, None, device_id=device_id)
     return response
+
+
+def register_mock_login(router_instance, enabled: bool) -> None:
+    """只在 MOCK_MODE=1 时挂载演示登录。
+
+    生产环境关掉 Mock 时**不注册这条路由**：不是返回 403（那还留着一个可被探测、
+    可被误开的后门），而是根本不存在。演示数据也只在空库时随它一起产生。
+    """
+    if not enabled:
+        return
+    router_instance.add_api_route(
+        "/auth/mock", mock_login, methods=["POST"], name="mock_login", tags=["auth"]
+    )
+
+
+register_mock_login(router, settings.mock_mode)
 
 
 @router.post("/auth/logout")

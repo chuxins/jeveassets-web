@@ -530,7 +530,9 @@ class TestDemoLoginGuard(unittest.TestCase):
 
         db = make_db()
         try:
-            with patch.object(mock, "seed") as seed:
+            # 仓库里的 .env 是 MOCK_MODE=0（对着生产），这里显式打开才能验证播种
+            with patch.object(auth_routes.settings, "mock_mode", True), \
+                    patch.object(mock, "seed") as seed:
                 auth_routes._ensure_demo_data(db)
                 seed.assert_called_once()
         finally:
