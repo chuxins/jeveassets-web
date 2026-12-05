@@ -230,12 +230,14 @@ class TestJournal(unittest.TestCase):
         )
         self.db.commit()
 
-        all_stats = journal_stats(self.db, [self.cid], days=30)
-        self.assertAlmostEqual(all_stats["income"], 1800.0)
-        self.assertEqual(all_stats["count"], 4)
-        self.assertEqual(all_stats["excluded_types"], [])
+        # 显式关掉才能看到原始口径（含内部腾挪）
+        raw = journal_stats(self.db, [self.cid], days=30, exclude_transfers=False)
+        self.assertAlmostEqual(raw["income"], 1800.0)
+        self.assertEqual(raw["count"], 4)
+        self.assertEqual(raw["excluded_types"], [])
 
-        real = journal_stats(self.db, [self.cid], days=30, exclude_transfers=True)
+        # 默认就剔除内部转账：不再需要传参
+        real = journal_stats(self.db, [self.cid], days=30)
         self.assertAlmostEqual(real["income"], 300.0)
         self.assertAlmostEqual(real["expense"], -100.0)
         self.assertAlmostEqual(real["net"], 200.0)

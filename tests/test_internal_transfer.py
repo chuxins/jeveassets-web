@@ -190,5 +190,58 @@ class TestInternalTransferFilter(unittest.TestCase):
         self.assertNotIn("market_transaction", INTERNAL_TRANSFER_TYPES)
 
 
+class TestJournalRoute(unittest.TestCase):
+    """`/api/wallet/journal` 始终剔除内部转账，但朋友转赠必须留着。"""
+
+    def setUp(self) -> None:
+        from app.models import User, WalletJournal
+
+        self.db = make_db()
+        self.user = User(display_name="u", settings_json="{}")
+        self.db.add(self.user)
+        self.db.flush()
+        self.a = Character(user_id=self.user.id, character_id=1001, name="A", device_id="dev")
+        self.b = Character(user_id=self.user.id, character_id=1002, name="B", device_id="dev")
+        self.db.add_all([self.a, self.b])
+        self.db.flush()
+        self.user._device_id = "dev"
+
+        def entry(entry_id, ref_type, amount, first, second):
+            return WalletJournal(
+                character_id=self.a.id, entry_id=entry_id, date=utcnow(),
+                ref_type=ref_type, amount=amount, balance=0.0,
+                first_party_id=first, second_party_id=second,
+            )
+
+        self.db.add_all([
+            # 自己两个号之间倒钱 → 剔除
+            entry(1, "player_donation", 1000.0, self.a.character_id, self.b.character_id),
+            # 朋友转赠 → 保留（ref_type 相同，但对手方不是自己人）
+            entry(2, "player_donation", 500.0, 9999, self.a.character_id),
+            # 普通收入 → 保留
+            entry(3, "bounty_prizes", 300.0, None, self.a.character_id),
+        ])
+        self.db.commit()
+
+    def tearDown(self) -> None:
+        self.db.close()
+
+    def test_journal_excludes_internal_but_keeps_friend(self) -> None:
+        from app.api.routes import wallet as wallet_routes
+
+        result = wallet_routes.journal(
+            character_id=None, days=30, page=1, page_size=50, user=self.user, db=self.db
+        )
+        rows = result["data"]
+        self.assertEqual(len(rows), 2, rows)
+        self.assertEqual({r["ref_type"] for r in rows}, {"player_donation", "bounty_prizes"})
+        # 留下的是「朋友转赠」那笔，不是 A→B 的内部转账
+        donation = next(r for r in rows if r["ref_type"] == "player_donation")
+        self.assertAlmostEqual(donation["amount"], 500.0)
+        self.assertEqual(result["excluded_internal"], 1)
+        self.assertEqual(result["stats"]["excluded_count"], 1)
+        self.assertAlmostEqual(result["stats"]["income"], 800.0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -144,14 +144,13 @@ def journal(
     days: int = 30,
     page: int = 1,
     page_size: int = 50,
-    exclude_transfers: bool = False,
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """钱包流水：收入/支出/净额 + 按类型聚合 + 明细分页。
 
-    `exclude_transfers=true` 只剔除**本设备已登录角色之间**的相互转账，
-    剩下的才是真实经营收支。
+    **始终剔除本设备已登录角色之间**的相互转账（不再提供开关）：
+    自己两个号倒钱、公司账户调拨这类内部腾挪不算经营收支，混进来会把收入和支出一起放大。
 
     注意「本设备」这三个字：`resolve_character_scope` 已经按设备过滤过了，
     所以 `own_esi_ids` 里只有这台设备看得到的角色。别的设备上的号转给你的钱，
@@ -168,7 +167,7 @@ def journal(
         return {
             "data": [],
             "meta": {"total": 0, "page": page, "page_size": page_size},
-            "stats": journal_stats(db, [], days, exclude_transfers),
+            "stats": journal_stats(db, [], days, True, own_esi_ids),
         }
 
     since = utcnow() - timedelta(days=days)
@@ -177,9 +176,30 @@ def journal(
         .where(WalletJournal.character_id.in_(ids), WalletJournal.date >= since)
         .order_by(WalletJournal.date.desc())
     )
-    if exclude_transfers:
-        stmt = stmt.where(WalletJournal.ref_type.notin_(list(INTERNAL_TRANSFER_TYPES)))
     rows = list(db.scalars(stmt))
+
+    # 精确剔除内部转账：只看「转账类 ref_type + 对手方是本设备角色」这一种组合。
+    # 不能按类型一刀切——player_donation 既可能是自己小号倒钱，也可能是朋友转给你的真收入。
+    own_esi = {c.character_id for c in characters}
+
+    def is_internal(entry: WalletJournal) -> bool:
+        if entry.ref_type not in INTERNAL_TRANSFER_TYPES:
+            return False
+        first, second = entry.first_party_id, entry.second_party_id
+        if first in own_esi:
+            return second in own_esi
+        if second in own_esi:
+            return first in own_esi
+        return False
+
+    internal_count = 0
+    kept: list[WalletJournal] = []
+    for entry in rows:
+        if is_internal(entry):
+            internal_count += 1
+            continue
+        kept.append(entry)
+    rows = kept
     total = len(rows)
     page_rows = rows[(page - 1) * page_size : page * page_size]
 
@@ -236,7 +256,7 @@ def journal(
     return {
         "data": data,
         "meta": {"total": total, "page": page, "page_size": page_size},
-        "stats": journal_stats(
-            db, ids, days=days, exclude_transfers=exclude_transfers, own_esi_ids=own_esi_ids
-        ),
+        "stats": journal_stats(db, ids, days=days, exclude_transfers=True, own_esi_ids=own_esi_ids),
+        # 让前端能说清「这次统计剔掉了多少笔内部转账」
+        "excluded_internal": internal_count,
     }

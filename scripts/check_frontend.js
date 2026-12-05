@@ -337,7 +337,9 @@ function fakeFetch(url, options) {
         },
       ],
       meta: { total: 1, page: 1, page_size: 80 },
+      excluded_internal: 3,
       stats: {
+        excluded_count: 3,
         days: 30,
         income: 5e9,
         expense: -2e9,
@@ -1151,6 +1153,16 @@ async function runChecks() {
     } else {
       checks.push(["去向请求", false, "原因标签没绑定点击"]);
     }
+  }
+
+  // 钱包：不再有「排除内部转账」开关，改为始终剔除并显示笔数
+  {
+    const legacy = document.getElementById("excludeTransfers");
+    checks.push(["排除内部转账开关已移除", !legacy, legacy ? "还能找到 checkbox" : "已移除"]);
+    const summary = store.get("walletSummary");
+    const html = summary ? String(summary.innerHTML || "") : "";
+    const shown = html.includes("已剔除") && html.includes("内部转账");
+    checks.push(["钱包显示剔除笔数", shown, shown ? "已显示「已剔除 N 笔内部转账」" : "没显示剔除笔数"]);
   }
 
   // AI 洞察：后端启用时面板可见，点「生成摘要」能拿到并渲染结果

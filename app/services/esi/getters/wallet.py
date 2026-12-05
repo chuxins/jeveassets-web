@@ -277,7 +277,8 @@ def journal_stats(
     db: Session,
     character_ids: list[int],
     days: int = 30,
-    exclude_transfers: bool = False,
+    # 默认就剔除内部转账：自己几个号之间倒钱不该算进经营收支
+    exclude_transfers: bool = True,
     own_esi_ids: dict[int, int] | None = None,
 ) -> dict[str, Any]:
     """最近 N 天的收入 / 支出 / 净额，以及按类型聚合的 Top 条目。

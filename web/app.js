@@ -23,7 +23,6 @@ const state = {
   trendDays: 30,
   trend: null,
   walletDays: 30,
-  excludeTransfers: false,
   health: {},
   charRows: [],
   contractFilter: "active",
@@ -761,7 +760,7 @@ async function loadAssets() {
 
 function refreshSignature() {
   return JSON.stringify([currentQuery(), state.characterId, state.page, state.pageSize,
-    state.trendDays, state.walletDays, state.excludeTransfers, state.contractFilter]);
+    state.trendDays, state.walletDays, state.contractFilter]);
 }
 
 let refreshPending = false;
@@ -939,7 +938,6 @@ async function loadWalletDetail() {
   const days = state.walletDays || 30;
   const params = new URLSearchParams({ days: String(days), page: "1", page_size: "80" });
   if (state.characterId) params.set("character_id", state.characterId);
-  if (state.excludeTransfers) params.set("exclude_transfers", "true");
   let body;
   try {
     body = await api("/api/wallet/journal?" + params.toString());
@@ -950,13 +948,14 @@ async function loadWalletDetail() {
   const stats = body.stats || {};
   const rows = body.data || [];
 
-  const excluded = (stats.excluded_types || []).length;
+  // 内部转账现在是「始终剔除」，所以直接显示剔掉了多少笔，而不是让用户以为有个开关
+  const excludedCount = Number(body.excluded_internal || stats.excluded_count || 0);
   $("walletSummary").innerHTML = `
     <div class="ws-item"><span>收入</span><strong class="up">+${fmtNum(stats.income || 0)}</strong></div>
     <div class="ws-item"><span>支出</span><strong class="down">${fmtNum(stats.expense || 0)}</strong></div>
     <div class="ws-item"><span>净额</span><strong class="${(stats.net || 0) >= 0 ? "up" : "down"}">${(stats.net || 0) >= 0 ? "+" : ""}${fmtNum(stats.net || 0)}</strong></div>
     <div class="ws-item"><span>笔数</span><strong>${fmtInt(stats.count || 0)}</strong></div>
-    ${excluded ? `<div class="ws-item"><span>已排除</span><strong class="muted">${excluded} 类内部转账</strong></div>` : ""}
+    ${excludedCount ? `<div class="ws-item"><span>已剔除</span><strong class="muted">${fmtInt(excludedCount)} 笔内部转账</strong></div>` : ""}
   `;
 
   const types = stats.by_type || [];
@@ -2492,14 +2491,7 @@ function bind() {
   }
   on("btnClearFilters", "click", () => clearFilters());
   on("btnWalletClose", "click", () => toggleWalletPanel(false));
-  const excludeBox = $("excludeTransfers");
-  if (excludeBox) {
-    excludeBox.checked = state.excludeTransfers;
-    excludeBox.addEventListener("change", (e) => {
-      state.excludeTransfers = e.target.checked;
-      loadWalletDetail().catch((err) => pushLog("error", String(err.message || err)));
-    });
-  }
+
   for (const tab of document.querySelectorAll("#walletRange .tab")) {
     tab.addEventListener("click", () => {
       document.querySelectorAll("#walletRange .tab").forEach((t) => t.classList.remove("active"));
