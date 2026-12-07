@@ -41,7 +41,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(
-    title="jeve-web",
+    title="EVE资产管理器",
     description="jEveAssets 的 Web 重写版（P1a：真实市价 + 自动调度 + 中文界面）",
     version="0.2.0",
     lifespan=lifespan,

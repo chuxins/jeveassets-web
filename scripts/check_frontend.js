@@ -733,6 +733,12 @@ for (const token of removed) {
   }
 }
 if (!html.includes("loginBar")) errors.push("缺少 loginBar（未登录提示条）");
+if (!html.includes("<title>EVE资产管理器</title>")) {
+  errors.push("浏览器标题应为「EVE资产管理器」");
+}
+if (!/<h1[^>]*>\s*EVE资产管理器\s*<\/h1>/.test(html)) {
+  errors.push("左上角品牌应为「EVE资产管理器」");
+}
 // 演示入口不该写死在 HTML 里：生产页面不能出现这个按钮
 if (html.includes("btnMockLogin")) {
   errors.push("index.html 里不该有 btnMockLogin（演示登录按钮应当按需生成）");

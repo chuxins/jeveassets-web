@@ -1,4 +1,4 @@
-// jeve-web P0 前端：零构建 ES Module SPA。
+// EVE资产管理器前端：零构建 ES Module SPA。
 // 表头/筛选项/汇总维度全部由服务端元数据驱动（/api/schema/columns/assets 等）。
 
 const state = {
