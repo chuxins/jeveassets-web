@@ -258,6 +258,21 @@ GET /api/snapshots/movement/explain?type_id=<类型>&character_id=&mode=
 > 明细是随快照一起写的，**从本版本开始积累**：升级前已有的历史快照没有明细，
 > 弹窗会明确提示「再记一笔快照之后就能对比了」，不会拿空数据冒充「没有变动」。
 
+## 技能数据的新鲜度
+
+技能点在训练中**每小时都在增长**，所以 `skills` / `skillqueue` 两个任务必须在
+`AUTO_TASKS` 白名单里，否则调度器永远不会跑它们，页面会一直显示授权那天的旧值
+（实际踩过：站点显示 2,901 万，游戏里已经 2,944 万）。
+
+| 项 | 值 | 说明 |
+| --- | --- | --- |
+| `AUTO_TASKS` | 含 `skills,skillqueue` | 漏掉就是「页面数字一直不动」 |
+| `SkillsGetter.default_ttl` | 3600s | ESI 有 `expires` 头时以头为准 |
+| `SkillQueueGetter.default_ttl` | 1800s | 队列会随时插队/清空，刷得更勤 |
+
+`GET /api/skills` 的摘要里带 `updated_at`，界面显示「总技能点 · X 前更新」，
+数据陈旧一眼可见。
+
 ## 钱包统计口径
 
 钱包的收入 / 支出 / 净额**始终剔除本设备已登录角色之间的相互转账**（`player_donation`、

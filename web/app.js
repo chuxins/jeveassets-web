@@ -1528,7 +1528,10 @@ async function loadSkills() {
   const groups = sum.by_group || [];
   $("skillSummary").innerHTML = `
     <div class="ws-item"><span>已训练</span><strong>${fmtInt(sum.skill_count || 0)} 项</strong></div>
-    <div class="ws-item"><span>总技能点</span><strong>${fmtInt(sum.total_sp || 0)}</strong></div>
+    <div class="ws-item">
+      <span>总技能点${sum.updated_at ? ` · ${fmtAgo(sum.updated_at)}更新` : ""}</span>
+      <strong>${fmtInt(sum.total_sp || 0)}</strong>
+    </div>
     ${
       sum.queue_seconds
         ? `<div class="ws-item"><span>队列剩余</span><strong>${fmtDuration(sum.queue_seconds)}</strong></div>`

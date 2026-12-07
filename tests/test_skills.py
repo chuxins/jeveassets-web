@@ -261,5 +261,60 @@ class TestSkillsFetchReturnType(unittest.TestCase):
         )
 
 
+class TestSkillAutoRefresh(unittest.TestCase):
+    """技能点每小时都在变：技能任务必须在自动白名单里，否则页面会一直显示旧值。"""
+
+    def test_skills_in_auto_tasks(self) -> None:
+        from app.core.config import settings
+
+        tasks = settings.auto_task_list
+        self.assertIn("skills", tasks, "skills 不在 AUTO_TASKS 里，调度器永远不会刷新技能点")
+        self.assertIn("skillqueue", tasks)
+
+    def test_skills_getter_has_fresh_ttl(self) -> None:
+        from app.services.esi.getters.skills import SkillQueueGetter, SkillsGetter
+
+        # 训练中的技能每小时都会涨，TTL 不能是一天
+        self.assertLessEqual(SkillsGetter.default_ttl, 3600)
+        self.assertLessEqual(SkillQueueGetter.default_ttl, 1800)
+        self.assertGreaterEqual(SkillsGetter.default_ttl, 600, "太短会浪费 ESI 配额")
+
+    def test_summary_reports_freshness(self) -> None:
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        from app.db import Base
+        from app.models import Character, CharacterSkill, User
+        from app.services.esi.getters.skills import skills_summary
+
+        engine = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(engine)
+        db = sessionmaker(bind=engine, expire_on_commit=False)()
+        try:
+            user = User(display_name="u", settings_json="{}")
+            db.add(user)
+            db.flush()
+            ch = Character(user_id=user.id, character_id=42, name="c")
+            db.add(ch)
+            db.flush()
+            db.add_all([
+                CharacterSkill(character_id=ch.id, skill_id=1, active_level=5,
+                               trained_level=5, skillpoints=1_000),
+                CharacterSkill(character_id=ch.id, skill_id=2, active_level=1,
+                               trained_level=3, skillpoints=250),
+            ])
+            db.commit()
+            summary = skills_summary(db, [ch.id])
+            self.assertEqual(summary["total_sp"], 1250)
+            self.assertIsNotNone(summary["updated_at"], "缺少 updated_at，页面无法提示数据新鲜度")
+        finally:
+            db.close()
+
+    def test_empty_summary_has_updated_at_key(self) -> None:
+        from app.services.esi.getters.skills import skills_summary
+
+        self.assertIsNone(skills_summary(None, [])["updated_at"])
+
+
 if __name__ == "__main__":
     unittest.main()

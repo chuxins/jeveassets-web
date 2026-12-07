@@ -38,6 +38,7 @@ def _parse_time(raw: Any) -> datetime | None:
 
 class SkillsGetter(BaseGetter):
     task = "skills"
+    # 技能点在训练中持续增长，1 小时刷新一次；ESI 有 expires 头时以头为准
     default_ttl = 3600
 
     def fetch(self, client: EsiClient, character: Character) -> Any:
@@ -114,7 +115,8 @@ class SkillsGetter(BaseGetter):
 
 class SkillQueueGetter(BaseGetter):
     task = "skillqueue"
-    default_ttl = 600
+    # 队列会随时改（插队、清空），比技能本身更频繁
+    default_ttl = 1800
 
     def fetch(self, client: EsiClient, character: Character) -> Any:
         payload, _headers = client.get(f"/characters/{character.character_id}/skillqueue/")
@@ -154,6 +156,7 @@ def skills_summary(db: Session, character_ids: list[int]) -> dict[str, Any]:
     if not character_ids:
         return {
             "total_sp": 0,
+            "updated_at": None,
             "skill_count": 0,
             "by_group": [],
             "queue": [],
@@ -226,8 +229,15 @@ def skills_summary(db: Session, character_ids: list[int]) -> dict[str, Any]:
         )
 
     queue_seconds = int((finish - now).total_seconds()) if finish else 0
+    # 数据新鲜度：技能点在训练中每小时都会变，页面要能看出这份数据是多久前抓的
+    newest = db.scalar(
+        select(func.max(CharacterSkill.updated_at)).where(
+            CharacterSkill.character_id.in_(character_ids)
+        )
+    )
     return {
         "total_sp": total_sp,
+        "updated_at": newest.isoformat(timespec="seconds") if newest else None,
         "skill_count": skill_count,
         "by_group": by_group,
         "queue": queue,

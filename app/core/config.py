@@ -56,9 +56,11 @@ class Settings(BaseSettings):
     scheduler_interval: int = 60  # 秒，多久扫一次到期任务
     # 自动跑的任务白名单。注意：CHARACTER_CHAIN / DEFAULT_CHAIN 里写了但这里没列的任务
     # 会被调度器直接跳过（`_due_character` 先查这个白名单），加到链里不等于会跑。
+    # 注意 skills / skillqueue：它们每小时都在变（正在训练），漏掉就会出现
+    # 「站点显示 2,901 万，游戏里已经 2,944 万」这种陈旧数据。
     auto_tasks: str = (
         "item_types,locations,assets,type_names,location_names,prices,"
-        "wallet,journal,market_orders,contracts,snapshot"
+        "wallet,journal,market_orders,contracts,skills,skillqueue,snapshot"
     )
     # 调度启动作业后，隔多久再允许下一轮（防止小 TTL 任务把线程池填满）
     scheduler_cooldown: int = 30
