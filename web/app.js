@@ -194,21 +194,31 @@ function setEmailHint(text, kind = "") {
 
 function setEmailMode(mode) {
   emailMode = mode === "register" ? "register" : "login";
+  const isRegister = emailMode === "register";
+  const minLen = state.emailMinLen || 8;
+
+  const title = $("loginTitle");
+  const sub = $("loginSub");
   const submit = $("btnEmailSubmit");
+  const switchHint = $("loginSwitchHint");
   const toggle = $("btnEmailMode");
   const pwd = $("passwordInput");
-  if (submit) submit.textContent = emailMode === "login" ? "登录" : "注册并登录";
-  if (toggle) toggle.textContent = emailMode === "login" ? "注册新账号" : "返回登录";
-  if (pwd) pwd.autocomplete = emailMode === "login" ? "current-password" : "new-password";
-  const minLen = state.emailMinLen || 8;
-  if (pwd) {
-    pwd.minLength = emailMode === "login" ? 1 : minLen;
-    pwd.placeholder = emailMode === "login" ? "密码" : `密码（至少 ${minLen} 位）`;
+
+  if (title) title.textContent = isRegister ? "创建账号" : "登录";
+  if (sub) {
+    sub.textContent = isRegister
+      ? "一个邮箱就是一套角色视图。注册后回到页面，点「＋ 添加角色」授权 EVE 角色。"
+      : "同一个邮箱在任何设备登录，看到的都是同一套角色。";
   }
-  setEmailHint(
-    emailMode === "login" ? "" : "注册后这个邮箱就是一个独立账号，与其他邮箱的角色互不可见",
-    ""
-  );
+  if (submit) submit.textContent = isRegister ? "注册并登录" : "登录";
+  if (switchHint) switchHint.textContent = isRegister ? "已经有账号了？" : "还没有账号？";
+  if (toggle) toggle.textContent = isRegister ? "返回登录" : "立即注册";
+  if (pwd) {
+    pwd.autocomplete = isRegister ? "new-password" : "current-password";
+    pwd.minLength = isRegister ? minLen : 1;
+    pwd.placeholder = isRegister ? `至少 ${minLen} 位` : "密码";
+  }
+  setEmailHint("");
 }
 
 async function submitEmailForm(ev) {
@@ -217,11 +227,22 @@ async function submitEmailForm(ev) {
   const password = $("passwordInput")?.value || "";
   if (!email || !password) {
     setEmailHint("邮箱和密码都要填", "bad");
+    ($("emailInput") || $("passwordInput"))?.focus();
+    return;
+  }
+  const minLen = state.emailMinLen || 8;
+  if (emailMode === "register" && password.length < minLen) {
+    setEmailHint(`密码至少要 ${minLen} 位`, "bad");
+    $("passwordInput")?.focus();
     return;
   }
   const submit = $("btnEmailSubmit");
-  if (submit) submit.disabled = true;
-  setEmailHint(emailMode === "login" ? "登录中…" : "创建账号中…");
+  const idleLabel = emailMode === "login" ? "登录" : "注册并登录";
+  if (submit) {
+    submit.disabled = true;
+    submit.textContent = emailMode === "login" ? "登录中…" : "创建中…";
+  }
+  setEmailHint("");
   try {
     const path = emailMode === "login" ? "/auth/email/login" : "/auth/email/register";
     // 不用 api()：它把 401 一律当「会话失效」跳登录页，这里要拿到后端原话
@@ -238,7 +259,8 @@ async function submitEmailForm(ev) {
       /* 非 JSON */
     }
     if (!resp.ok) {
-      setEmailHint(body.detail ? String(body.detail) : `${resp.status} 登录失败`, "bad");
+      setEmailHint(body.detail ? String(body.detail) : `${resp.status} 操作失败`, "bad");
+      if (resp.status === 401) $("passwordInput")?.focus();
       return;
     }
     const who = body.email || email;
@@ -253,7 +275,10 @@ async function submitEmailForm(ev) {
   } catch (err) {
     setEmailHint(String(err.message || err), "bad");
   } finally {
-    if (submit) submit.disabled = false;
+    if (submit) {
+      submit.disabled = false;
+      submit.textContent = idleLabel;
+    }
   }
 }
 
@@ -264,27 +289,38 @@ async function loadEmailStatus() {
     state.emailMinLen = data.password_min_len || 8;
     state.signupOpen = !!data.signup_open;
     state.esiConfigured = !!data.esi_configured;
+
+    // 没开放注册就没什么可切换的，把入口收掉，免得点了只报错
     const toggle = $("btnEmailMode");
     if (toggle) toggle.hidden = !state.signupOpen;
-    // 真实 ESI 模式下登录顺序是「先邮箱、再授权角色」，直接写清楚省得试错
-    const esiHint = data.esi_configured
-      ? "先登录邮箱账号，再点「使用 EVE 账号登录」把角色授权到这个账号下"
-      : "";
-    if (!data.email_accounts) {
-      setEmailHint(
-        esiHint || (data.signup_open ? "首次使用：填邮箱和密码点「注册新账号」即可" : "需要管理员创建账号"),
-        ""
-      );
-    } else if (esiHint) {
-      setEmailHint(esiHint, "");
+    const switchHint = $("loginSwitchHint");
+    if (switchHint) switchHint.hidden = !state.signupOpen;
+
+    if (!data.email_accounts && state.signupOpen) {
+      // 全新实例：直接把表单切到「创建账号」，省得用户先登录再发现没有账号
+      setEmailMode("register");
+      setEmailHint("首次使用：填邮箱和密码创建第一个账号", "");
+      return;
     }
-    // 没配 ESI 时 EVE 登录按钮点了只会报错，直接藏起来
-    const esiBtn = $("btnEsiLogin");
-    if (esiBtn && !data.esi_configured) esiBtn.hidden = true;
     setEmailMode(emailMode);
+    if (!data.email_accounts) {
+      setEmailHint("还没有账号，需要管理员在服务器上创建", "");
+    } else if (!state.esiConfigured) {
+      setEmailHint("未配置 ESI，登录后暂时拿不到角色数据", "");
+    }
   } catch (_) {
     /* 探测失败不影响手动填表 */
   }
+}
+
+function togglePasswordVisible() {
+  const pwd = $("passwordInput");
+  const btn = $("btnTogglePwd");
+  if (!pwd || !btn) return;
+  const show = pwd.type === "password";
+  pwd.type = show ? "text" : "password";
+  btn.textContent = show ? "隐藏" : "显示";
+  btn.title = show ? "隐藏密码" : "显示密码";
 }
 
 // ---------- 启动 ----------
@@ -336,9 +372,11 @@ async function boot() {
     ? `${who} · 演示模式（Mock 数据，未连接 ESI）`
     : `${who} · 已连接 ESI · ${state.me.characters.length} 个角色`;
 
-  $("btnEsiLogin").hidden = state.me.esi_configured ? false : true;
-  if (!state.me.esi_configured) {
-    $("loginHint").textContent = "未配置 ESI_CLIENT_ID/SECRET，只能使用演示数据。";
+  // 「＋ 添加角色」是唯一进 EVE 授权的入口（登录页不再放 EVE 登录按钮：
+  // 角色必须挂在某个邮箱账号下，先授权会变成没人认领的孤儿）
+  $("btnAddCharacter").hidden = !state.me.esi_configured;
+  if (!state.me.esi_configured && state.me.characters.length === 0) {
+    $("loginHint").textContent = "未配置 ESI_CLIENT_ID/SECRET，暂时拿不到角色数据。";
   }
 
   state.columns = await api("/api/schema/columns/assets");
@@ -2499,6 +2537,7 @@ function bind() {
   // 邮箱账号：登录 / 注册切换
   on("emailForm", "submit", (e) => submitEmailForm(e));
   on("btnEmailMode", "click", () => setEmailMode(emailMode === "login" ? "register" : "login"));
+  on("btnTogglePwd", "click", togglePasswordVisible);
   on("btnUpdate", "click", triggerUpdate);
   on("btnCloseLog", "click", () => {
     $("logPanel").hidden = true;
