@@ -206,8 +206,15 @@ PASSWORD_MIN_LEN=8
 | 请求的 scope | assets / structures / contracts / skills / skillqueue / wallet（见下） |
 
 ```ini
-ESI_SCOPES=esi-assets.read_assets.v1,esi-universe.read_structures.v1,esi-contracts.read_character_contracts.v1,esi-skills.read_skills.v1,esi-skills.read_skillqueue.v1,esi-wallet.read_character_wallet.v1,esi-markets.read_character_orders.v1
+# 16 项：资产 / 建筑 / 钱包 / 市场订单 / 合同 / 技能 / 技能队列 / 蓝图 / 克隆 /
+# 植入体 / 工业 / 采矿 / 忠诚点 / 声望 / 位置 / 当前舰船
+# 点「＋ 添加角色」时一次性请求全部，不需要再单独授权
+ESI_SCOPES=esi-assets.read_assets.v1,esi-universe.read_structures.v1,esi-wallet.read_character_wallet.v1,esi-markets.read_character_orders.v1,esi-contracts.read_character_contracts.v1,esi-skills.read_skills.v1,esi-skills.read_skillqueue.v1,esi-characters.read_blueprints.v1,esi-clones.read_clones.v1,esi-clones.read_implants.v1,esi-industry.read_character_jobs.v1,esi-industry.read_character_mining.v1,esi-characters.read_loyalty.v1,esi-characters.read_standings.v1,esi-location.read_location.v1,esi-location.read_ship_type.v1
 ```
+
+**这 16 项必须全部在 <https://developers.eveonline.com> 的应用里勾上**。EVE 对「请求了但应用没启用」的
+scope 会直接报 `invalid scope`，整个授权失败（不是降级）。只想保留最核心的几项就把列表缩短——
+改完 `systemctl restart jeve-web` 即可。
 
 | scope | 覆盖的功能 |
 | --- | --- |

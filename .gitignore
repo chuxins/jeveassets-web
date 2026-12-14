@@ -12,3 +12,4 @@ _sde/
 logs/
 .idea/
 .vscode/
+.env.bak*
