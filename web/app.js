@@ -275,14 +275,16 @@ async function submitEmailForm(ev) {
       ? `（已接管历史账号的 ${body.adopted_characters || 0} 个角色）`
       : "";
     setEmailHint(`已登录 ${who}${adopted}`, "ok");
-    // 前端还没有改密入口（后端 /auth/email/password 是好的，只是没界面），
-    // 所以登录/注册成功后先把这句话摆在用户面前，确认了再进主界面。
-    // alert 是阻塞的：用户不点「确定」，下面的 reload 不会执行。
-    window.alert(PASSWORD_NOTICE);
-    // 会话在 cookie 里，重载后由 boot() 重新拉 /api/me，比手工补状态干净
-    setTimeout(() => {
-      if (typeof location.reload === "function") location.reload();
-    }, 60);
+    // 用站内弹窗（和删除确认、明细弹窗同一套 .modal 样式），原生 alert 太突兀。
+    // showModal 返回 Promise：用户点「我记住了」之后才 resolve，接着才进主界面。
+    await showModal({
+      title: emailMode === "register" ? "账号已创建" : "登录成功",
+      html: `<p>${escapeHtml(PASSWORD_NOTICE)}</p>
+             <p class="modal-account">${escapeHtml(who)}</p>`,
+      confirmText: "我记住了",
+      cancelText: "",
+    });
+    if (typeof location.reload === "function") location.reload();
   } catch (err) {
     setEmailHint(String(err.message || err), "bad");
   } finally {
