@@ -190,6 +190,32 @@ let emailMode = "login"; // login | register
 // 前端还没有改密界面（后端接口在，只是没做入口），登录/注册成功后统一提醒一次
 const PASSWORD_NOTICE = "暂无修改密码功能，请记住你的账号和密码";
 
+// 「登录后账号下没有角色就自动去 ESI 授权」的一次性标记。
+// sessionStorage 在跨站回跳（EVE 授权页 → /callback → /）之后仍然保留，
+// 正好用来区分「第一次进」和「刚取消授权回来」。
+const AUTO_AUTH_KEY = "jeve.autoAuthOnce";
+function autoAuthDone() {
+  try {
+    return sessionStorage.getItem(AUTO_AUTH_KEY) === "1";
+  } catch (_) {
+    return false;
+  }
+}
+function markAutoAuth() {
+  try {
+    sessionStorage.setItem(AUTO_AUTH_KEY, "1");
+  } catch (_) {
+    /* 隐私模式下 sessionStorage 可能不可写，退化成每次刷新都跳 */
+  }
+}
+function clearAutoAuth() {
+  try {
+    sessionStorage.removeItem(AUTO_AUTH_KEY);
+  } catch (_) {
+    /* ignore */
+  }
+}
+
 function setEmailHint(text, kind = "") {
   const hint = $("emailHint");
   if (!hint) return;
@@ -275,6 +301,9 @@ async function submitEmailForm(ev) {
       ? `（已接管历史账号的 ${body.adopted_characters || 0} 个角色）`
       : "";
     setEmailHint(`已登录 ${who}${adopted}`, "ok");
+    // 新登录 = 新身份：把「自动授权已经试过」的标记清掉，
+    // 这样账号下没有角色时会自动去 ESI 授权
+    clearAutoAuth();
     // 用站内弹窗（和删除确认、明细弹窗同一套 .modal 样式），原生 alert 太突兀。
     // showModal 返回 Promise：用户点「我记住了」之后才 resolve，接着才进主界面。
     await showModal({
@@ -399,6 +428,24 @@ async function boot() {
   }
 
   if (!state.me) return;
+
+  // 账号下还没有任何角色：直接拉去 EVE 授权，不用再点一次「＋ 添加角色」。
+  //
+  // 用 sessionStorage 记一次：用户点了「取消授权」回来时不该每次刷新都被弹走
+  // （回跳会带 login_error，那种情况也不跳）。登录/注册成功会清掉这个标记，
+  // 所以换账号后仍然会自动走一次。
+  if (
+    state.me.esi_configured &&
+    state.me.characters.length === 0 &&
+    !loginError &&
+    !autoAuthDone()
+  ) {
+    markAutoAuth();
+    $("brandSub").textContent = "正在前往 EVE 授权…";
+    location.replace("/auth/login");
+    return;
+  }
+
   $("loginBar").hidden = true;
   $("app").hidden = false;
   $("btnLogout").hidden = false;
