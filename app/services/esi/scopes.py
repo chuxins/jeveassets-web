@@ -41,6 +41,9 @@ SCOPES: tuple[Scope, ...] = (
     Scope("esi-planets.manage_planets.v1", "行星开发", ScopeGroup.CHARACTER, task="planetary"),
     Scope("esi-ui.write_waypoint.v1", "设置自动导航", ScopeGroup.CHARACTER),
     Scope("esi-skills.read_skills.v1", "技能", ScopeGroup.CHARACTER, task="skills"),
+    # 技能队列是独立 scope：只授权 read_skills 拿不到 /skillqueue/，
+    # 少了它「正在训练什么、几点练完」永远是空的。
+    Scope("esi-skills.read_skillqueue.v1", "技能队列", ScopeGroup.CHARACTER, task="skillqueue"),
     Scope("esi-characters.read_loyalty.v1", "忠诚点", ScopeGroup.CHARACTER, task="loyalty"),
     Scope("esi-characters.read_standings.v1", "NPC 声望", ScopeGroup.CHARACTER, task="npc_standing"),
     Scope("esi-industry.read_character_mining.v1", "采矿", ScopeGroup.CHARACTER, task="mining"),

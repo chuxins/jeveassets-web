@@ -110,6 +110,7 @@ function showLogin(hint = "") {
   const mockBtn = $("btnMockLogin");
   if (mockBtn) mockBtn.hidden = true;
   if (hint) $("loginHint").textContent = hint;
+  setEmailHint("");
 }
 
 /**
@@ -122,7 +123,7 @@ async function probeLoginOptions() {
     state.health = health;
     $("loginHint").textContent = health.mock_mode
       ? "未登录 · Mock 模式（可直接用演示数据）"
-      : "未登录 · 需要 EVE 角色授权";
+      : "未登录 · 先登录邮箱账号，再授权 EVE 角色";
     // 后端开了 MOCK_MODE 才生成「演示登录」；生产环境连按钮都不会出现
     if (health.mock_mode) ensureMockLoginButton();
   } catch (_) {
@@ -179,6 +180,113 @@ async function doLogout() {
   showLogin();
 }
 
+// ---------- 邮箱账号（角色隔离的边界） ----------
+// 一个邮箱 = 一套角色视图：同一个邮箱在任何设备登录都看到同样的号；
+// 不同邮箱互相看不见，也抢不走对方授权过的角色。
+let emailMode = "login"; // login | register
+
+function setEmailHint(text, kind = "") {
+  const hint = $("emailHint");
+  if (!hint) return;
+  hint.textContent = text || "";
+  hint.className = "login-hint" + (kind ? ` ${kind}` : "");
+}
+
+function setEmailMode(mode) {
+  emailMode = mode === "register" ? "register" : "login";
+  const submit = $("btnEmailSubmit");
+  const toggle = $("btnEmailMode");
+  const pwd = $("passwordInput");
+  if (submit) submit.textContent = emailMode === "login" ? "登录" : "注册并登录";
+  if (toggle) toggle.textContent = emailMode === "login" ? "注册新账号" : "返回登录";
+  if (pwd) pwd.autocomplete = emailMode === "login" ? "current-password" : "new-password";
+  const minLen = state.emailMinLen || 8;
+  if (pwd) {
+    pwd.minLength = emailMode === "login" ? 1 : minLen;
+    pwd.placeholder = emailMode === "login" ? "密码" : `密码（至少 ${minLen} 位）`;
+  }
+  setEmailHint(
+    emailMode === "login" ? "" : "注册后这个邮箱就是一个独立账号，与其他邮箱的角色互不可见",
+    ""
+  );
+}
+
+async function submitEmailForm(ev) {
+  if (ev) ev.preventDefault();
+  const email = ($("emailInput")?.value || "").trim();
+  const password = $("passwordInput")?.value || "";
+  if (!email || !password) {
+    setEmailHint("邮箱和密码都要填", "bad");
+    return;
+  }
+  const submit = $("btnEmailSubmit");
+  if (submit) submit.disabled = true;
+  setEmailHint(emailMode === "login" ? "登录中…" : "创建账号中…");
+  try {
+    const path = emailMode === "login" ? "/auth/email/login" : "/auth/email/register";
+    // 不用 api()：它把 401 一律当「会话失效」跳登录页，这里要拿到后端原话
+    const resp = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify({ email, password }),
+    });
+    let body = {};
+    try {
+      body = await resp.json();
+    } catch (_) {
+      /* 非 JSON */
+    }
+    if (!resp.ok) {
+      setEmailHint(body.detail ? String(body.detail) : `${resp.status} 登录失败`, "bad");
+      return;
+    }
+    const who = body.email || email;
+    const adopted = body.adopted
+      ? `（已接管历史账号的 ${body.adopted_characters || 0} 个角色）`
+      : "";
+    setEmailHint(`已登录 ${who}${adopted}`, "ok");
+    // 会话在 cookie 里，重载后由 boot() 重新拉 /api/me，比手工补状态干净
+    setTimeout(() => {
+      if (typeof location.reload === "function") location.reload();
+    }, 250);
+  } catch (err) {
+    setEmailHint(String(err.message || err), "bad");
+  } finally {
+    if (submit) submit.disabled = false;
+  }
+}
+
+async function loadEmailStatus() {
+  try {
+    const body = await fetch("/auth/email/status", { credentials: "same-origin" }).then((r) => r.json());
+    const data = body.data || {};
+    state.emailMinLen = data.password_min_len || 8;
+    state.signupOpen = !!data.signup_open;
+    state.esiConfigured = !!data.esi_configured;
+    const toggle = $("btnEmailMode");
+    if (toggle) toggle.hidden = !state.signupOpen;
+    // 真实 ESI 模式下登录顺序是「先邮箱、再授权角色」，直接写清楚省得试错
+    const esiHint = data.esi_configured
+      ? "先登录邮箱账号，再点「使用 EVE 账号登录」把角色授权到这个账号下"
+      : "";
+    if (!data.email_accounts) {
+      setEmailHint(
+        esiHint || (data.signup_open ? "首次使用：填邮箱和密码点「注册新账号」即可" : "需要管理员创建账号"),
+        ""
+      );
+    } else if (esiHint) {
+      setEmailHint(esiHint, "");
+    }
+    // 没配 ESI 时 EVE 登录按钮点了只会报错，直接藏起来
+    const esiBtn = $("btnEsiLogin");
+    if (esiBtn && !data.esi_configured) esiBtn.hidden = true;
+    setEmailMode(emailMode);
+  } catch (_) {
+    /* 探测失败不影响手动填表 */
+  }
+}
+
 // ---------- 启动 ----------
 async function boot() {
   const params = new URLSearchParams(location.search);
@@ -190,6 +298,7 @@ async function boot() {
   } catch (_) {
     showLogin(loginError ? `登录失败：${loginError}` : "");
     await probeLoginOptions();
+    await loadEmailStatus();
   }
 
   // 授权回调带回 ?character=<pk>：直接聚焦刚登录的那个号。
@@ -221,9 +330,11 @@ async function boot() {
   $("btnDevices").hidden = false;
   // 已登录时顶部显示「＋ 添加角色」，走同一个 /auth/login（会再授权一个角色）
   $("btnAddCharacter").hidden = !state.me.esi_configured;
+  // 账号标识放最前面：邮箱就是角色隔离的边界，用户得先看清自己是谁
+  const who = state.me.email || state.me.display_name;
   $("brandSub").textContent = state.me.mock_mode
-    ? "演示模式（Mock 数据，未连接 ESI）"
-    : `已连接 ESI · ${state.me.characters.length} 个角色`;
+    ? `${who} · 演示模式（Mock 数据，未连接 ESI）`
+    : `${who} · 已连接 ESI · ${state.me.characters.length} 个角色`;
 
   $("btnEsiLogin").hidden = state.me.esi_configured ? false : true;
   if (!state.me.esi_configured) {
@@ -2385,6 +2496,9 @@ function bind() {
     openDevices().catch((err) => pushLog("error", String(err.message || err)))
   );
   on("btnLogout", "click", doLogout);
+  // 邮箱账号：登录 / 注册切换
+  on("emailForm", "submit", (e) => submitEmailForm(e));
+  on("btnEmailMode", "click", () => setEmailMode(emailMode === "login" ? "register" : "login"));
   on("btnUpdate", "click", triggerUpdate);
   on("btnCloseLog", "click", () => {
     $("logPanel").hidden = true;

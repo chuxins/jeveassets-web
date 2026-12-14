@@ -36,6 +36,20 @@ class Settings(BaseSettings):
     # 只有确实需要「一台设备在线」时才打开。
     single_device: bool = False
 
+    # --- 账号与角色隔离 ---
+    # auto（默认）：有邮箱的账号按邮箱隔离；没有邮箱的老账号仍按设备隔离。
+    # email：一律按邮箱隔离（无邮箱账号视为单一操作者，能看到全部角色）。
+    # device：保留老行为，一律按设备隔离。
+    scope_mode: str = "auto"
+    # 是否允许自助注册邮箱账号（本地单操作者工具默认开；放到公网请关掉）
+    allow_signup: bool = True
+    # 首次注册时接管「唯一一个没有邮箱的老账号」，否则升级上来的角色会看不见
+    claim_legacy_on_signup: bool = True
+    password_min_len: int = 8
+    # 同一邮箱/IP 的登录失败阈值与窗口（秒），防暴力猜密码
+    login_fail_limit: int = 10
+    login_fail_window: int = 300
+
     # --- ESI ---
     esi_client_id: str = ""
     esi_client_secret: str = ""

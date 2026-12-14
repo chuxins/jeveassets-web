@@ -16,17 +16,30 @@ from app.db import get_db, utcnow
 from app.models import Character, User, UserSession
 from app.schemas import CharacterOut, MeOut
 from app.security import encrypt_str
-from app.services import mock
+from app.services import accounts, mock
+from app.services import snapshot as snapshot_service
 from app.services.esi import oauth, scopes as scope_defs
 
 log = logging.getLogger(__name__)
 router = APIRouter(tags=["auth"])
 
 
+class EmailLoginRequired(RuntimeError):
+    """还没登录邮箱账号就来授权角色。回调会把用户送回登录页。"""
+
+
 @router.get("/auth/login")
-def login() -> RedirectResponse:
+def login(
+    request: Request,
+    db: Session = Depends(get_db),
+    jeve_session: str | None = Cookie(default=None, alias=settings.session_cookie),
+) -> RedirectResponse:
     if not settings.esi_configured():
         raise HTTPException(status_code=400, detail="未配置 ESI_CLIENT_ID/SECRET，请先用 /auth/mock 登录")
+    # 角色要挂在某个账号下。已经有邮箱账号体系时，必须先登录，否则授权回来的
+    # 角色会变成谁都认领不了的孤儿（隔离上线后不再猜「挂给谁」）。
+    if accounts.count_email_users(db) and _session_uid(db, jeve_session) is None:
+        return RedirectResponse("/?login_error=" + quote("请先用邮箱登录，再授权 EVE 角色"), status_code=302)
     url = oauth.create_authorize_url(settings.scope_list)
     return RedirectResponse(url, status_code=302)
 
@@ -79,33 +92,30 @@ def _session_uid(db: Session, raw: str | None) -> int | None:
 def _resolve_user(db: Session, claims: dict, raw_session: str | None = None, raw_device: str | None = None) -> User:
     """决定这次授权回来的角色挂到谁名下。
 
-    这是**单操作者**工具：一个 Web 实例只服务一个人，所有授权的角色
-    （哪怕是不同 EVE 账号的）都应该归到同一个 user 下，这样多角色才能一起看。
+    **邮箱账号是唯一的归属依据**：谁登录的邮箱，角色就挂给谁。同一个人
+    换设备登录同一个邮箱，角色自然跟着走；不同邮箱之间互不可见。
 
-    以前按角色名找 user（`display_name == claims["name"]`），结果每登录一个
-    新角色就新建一个 user——两个号永远互相看不见。这个逻辑已经改掉：
-
-    1. 已有 session 的 user（在页面里点「＋ 添加角色」）→ 直接挂过去；
-    2. 否则复用库里第一个 user（单用户部署，重新登录不该造新用户）；
-    3. 库是空的才建第一个。
+    只有一种例外——**引导阶段**：库里还没有任何邮箱账号（刚部署、还没注册），
+    这时允许复用第一个老 user，否则连「第一次授权」都做不了。注册邮箱时
+    `accounts.register` 会把那个唯一老账号接管过来，历史角色不会丢。
     """
     uid = _session_uid(db, raw_session)
     if uid:
-        from app.api.deps import _resolve
-
-        current, _, _ = _resolve(db, raw_session, raw_device)
+        current = db.get(User, uid)
         if current is not None:
             return current
 
-    existing = db.scalar(select(User).order_by(User.id).limit(1))
-    if existing is not None:
-        return existing
+    if accounts.count_email_users(db) == 0 and accounts.total_users(db) <= 1:
+        existing = db.scalar(select(User).order_by(User.id).limit(1))
+        if existing is not None:
+            return existing
+        name = str(claims.get("name") or "operator")
+        user = User(display_name=name)
+        db.add(user)
+        db.flush()
+        return user
 
-    name = str(claims.get("name") or "operator")
-    user = User(display_name=name)
-    db.add(user)
-    db.flush()
-    return user
+    raise EmailLoginRequired("请先用邮箱登录，再授权 EVE 角色")
 
 
 def _handle_callback(
@@ -140,6 +150,13 @@ def _handle_callback(
 
         character = db.scalar(select(Character).where(Character.character_id == character_id))
         target = _resolve_user(db, claims, raw_session, raw_device)
+        if not accounts.can_bind_character(db, target, character):
+            # 角色是独占的：A 邮箱授权过的角色，B 邮箱再授权也不能改归属，
+            # 否则知道角色 ID 就能把它从别人账号里搬走。
+            owner = db.get(User, character.user_id)
+            return _login_fail(
+                f"角色 {claims.get('name') or character.name} 已绑定在 {accounts.describe_account(owner)} 下"
+            )
         if character is None:
             character = Character(
                 user_id=target.id,
@@ -149,10 +166,22 @@ def _handle_callback(
             )
             db.add(character)
             db.flush()
-            log.info("新角色 %s 绑定到设备 %s…", character.name, device_id[:8])
+            log.info("新角色 %s 绑定到账号 %s（设备 %s…）", character.name, accounts.describe_account(target), device_id[:8])
+            # 同一个 EVE 号以前在这个账号下留过快照（角色被删过）→ 把历史接回来，
+            # 曲线继续画，不是从今天重新开始。
+            rebound = snapshot_service.rebind_character(db, character)
+            if rebound:
+                log.info("角色 %s 的历史快照已接回（%s 条）", character.name, rebound)
         else:
             # 已有角色重新授权：挂到别的 user 下（历史遗留）就一起并过来
             if character.user_id != target.id:
+                # 换成另一个账号 = 换主人。旧账号的曲线里不该再出现这个号，
+                # 需求：删除旧快照、在新账号下重新建立。
+                dropped = snapshot_service.drop_for_account(
+                    db, character.user_id, character.character_id
+                )
+                if dropped:
+                    log.info("角色 %s 换到账号 %s，清掉旧快照 %s 条", character.name, target.id, dropped)
                 character.user_id = target.id
             # **只把这次授权的角色绑到这台设备**，不碰其他角色。
             #
@@ -161,6 +190,7 @@ def _handle_callback(
             # 看起来像「一次登录登了两个号」。角色归哪台设备，只由
             # 「你在哪台设备上授权它」决定，别的一律不猜。
             character.device_id = device_id
+            snapshot_service.rebind_character(db, character)
         user = target
 
         granted = oauth.store_tokens(character, token, pending.scopes)
@@ -173,6 +203,10 @@ def _handle_callback(
             )
         )
         db.commit()
+    except EmailLoginRequired as exc:
+        db.rollback()
+        log.info("授权回调被拒：尚未登录邮箱账号")
+        return _login_fail(str(exc))
     except Exception as exc:  # noqa: BLE001  落库失败也要给用户一句人话
         db.rollback()
         log.exception("回调落库失败")
@@ -318,15 +352,44 @@ def _demo_login_target(db: Session) -> tuple[User, str]:
 def mock_login(
     request: Request,
     db: Session = Depends(get_db),
+    jeve_session: str | None = Cookie(default=None, alias=settings.session_cookie),
     jeve_device: str | None = Cookie(default=None, alias=settings.device_cookie),
 ) -> Response:
     if not settings.mock_mode:
         raise HTTPException(status_code=403, detail="Mock 模式未开启")
-    _ensure_demo_data(db)
-    user, device_id = _demo_login_target(db)
+
+    from app.security import new_device_id, read_device
+
+    seeded: dict | None = None
+    # 已经登录邮箱账号时，演示数据必须挂到**这个账号**下：
+    # 否则点「演示登录」会把人切成另外一个用户，看起来像串号。
+    uid = _session_uid(db, jeve_session)
+    current = db.get(User, uid) if uid else None
+    if current is not None and current.email:
+        user = current
+        device_id = read_device(jeve_device) or new_device_id()
+        seeded = mock.seed(db, user=user)
+    elif accounts.count_email_users(db) > 0:
+        # 邮箱账号启用后，演示登录不能当后门用：否则任何人不输密码就能
+        # 进到「角色最多的那个账号」，隔离就白做了。
+        raise HTTPException(
+            status_code=403,
+            detail="本实例已启用邮箱账号：请先用邮箱登录，再点演示数据",
+        )
+    else:
+        _ensure_demo_data(db)
+        user, device_id = _demo_login_target(db)
+
     response = Response(
         content=json.dumps(
-            {"ok": True, "user": user.display_name, "user_id": user.id}, ensure_ascii=False
+            {
+                "ok": True,
+                "user": accounts.describe_account(user),
+                "user_id": user.id,
+                "email": user.email,
+                **({"seeded": seeded} if seeded else {}),
+            },
+            ensure_ascii=False,
         ),
         media_type="application/json",
     )
@@ -471,9 +534,11 @@ def me(user: User = Depends(current_user), db: Session = Depends(get_db)) -> MeO
         )
     return MeOut(
         user_id=user.id,
-        display_name=user.display_name,
+        display_name=accounts.describe_account(user),
         mock_mode=settings.mock_mode,
         esi_configured=settings.esi_configured(),
+        email=user.email,
+        scope_mode=settings.scope_mode,
         characters=characters,
     )
 

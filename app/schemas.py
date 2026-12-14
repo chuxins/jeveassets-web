@@ -43,6 +43,9 @@ class MeOut(BaseModel):
     display_name: str
     mock_mode: bool
     esi_configured: bool
+    # 账号标识（邮箱体系）。为空 = 老账号，可见性按设备过滤
+    email: str | None = None
+    scope_mode: str = "auto"
     characters: list[CharacterOut] = Field(default_factory=list)
 
 

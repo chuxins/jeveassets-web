@@ -12,7 +12,7 @@ from app.api.deps import current_user, user_characters
 from app.db import get_db
 from app.models import (
     Asset,
-    AssetSnapshot,
+    AssetSnapshotItem,
     Character,
     ItemType,
     MarketOrder,
@@ -23,6 +23,7 @@ from app.models import (
     WalletJournal,
 )
 from app.schemas import CharacterOut
+from app.services import snapshot as snapshot_service
 from app.services.esi import oauth
 
 log = logging.getLogger(__name__)
@@ -96,8 +97,15 @@ def remove_character(
     if character is None or character.user_id != user.id:
         raise HTTPException(status_code=404, detail="角色不存在")
 
+    # 快照不跟着删：它们的归属是「账号 + EVE 角色 ID」，不是这一条 characters 行。
+    # 只把绑定解掉（character_id → NULL），同一个号再授权回来时由
+    # snapshot.rebind_character 接回历史；换到别的邮箱则由回调里的 drop_for_account 清掉。
+    detached = snapshot_service.detach_character(db, character)
+
     removed: dict[str, int] = {}
-    for model in (Asset, MarketOrder, WalletJournal, WalletBalance, AssetSnapshot, TaskState, UpdateJob):
+    if detached:
+        removed["asset_snapshot_detached"] = detached
+    for model in (Asset, MarketOrder, WalletJournal, WalletBalance, AssetSnapshotItem, TaskState, UpdateJob):
         count = db.execute(delete(model).where(model.character_id == character.id)).rowcount or 0
         if count:
             removed[model.__tablename__] = count

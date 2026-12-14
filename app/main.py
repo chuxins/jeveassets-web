@@ -85,6 +85,7 @@ def healthz() -> dict:
 
 
 from app.api.routes import ai as ai_routes  # noqa: E402
+from app.api.routes import accounts as account_routes  # noqa: E402
 from app.api.routes import assets as assets_routes  # noqa: E402
 from app.api.routes import auth as auth_routes  # noqa: E402
 from app.api.routes import characters as character_routes  # noqa: E402
@@ -100,6 +101,7 @@ from app.api.routes import views as view_routes  # noqa: E402
 from app.api.routes import wallet as wallet_routes  # noqa: E402
 
 app.include_router(ai_routes.router)
+app.include_router(account_routes.router)
 app.include_router(auth_routes.router)
 app.include_router(character_routes.router)
 app.include_router(assets_routes.router)

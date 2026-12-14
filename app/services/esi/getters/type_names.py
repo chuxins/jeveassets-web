@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 import httpx
-from sqlalchemy import or_, select, union
+from sqlalchemy import func, or_, select, union
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -139,6 +139,40 @@ def fetch_group_names(
     return {gid: name for gid, name in result if name}
 
 
+def schedule_backfill(db: Session, type_ids: Any) -> bool:
+    """这批 type 里还有缺中文名的，就把全局「物品中文名」任务提前到下一轮。
+
+    没有这一步的话：技能任务 TTL 是 1 小时、中文名任务是 24 小时，新学的技能书
+    要等一整天才会显示中文（`Cruise Missiles` 挂着英文名）。这里只检查**本次
+    涉及到的** type，补齐之后不再反复排期。
+    """
+    ids = {int(t) for t in (type_ids or []) if t}
+    if not ids:
+        return False
+    missing = db.scalar(
+        select(func.count())
+        .select_from(ItemType)
+        .where(
+            ItemType.type_id.in_(list(ids)),
+            or_(ItemType.name_zh.is_(None), ItemType.group_id.is_(None)),
+        )
+    )
+    if not missing:
+        return False
+
+    from app.db import utcnow
+    from app.models import GlobalTaskState
+
+    state = db.get(GlobalTaskState, TypeNamesGetter.task)
+    if state is None:
+        db.add(GlobalTaskState(task_type=TypeNamesGetter.task, next_update=utcnow(), status="idle"))
+    else:
+        state.next_update = utcnow()
+        state.status = "idle"
+    db.commit()
+    return True
+
+
 class TypeNamesGetter(BaseGetter):
     """全局任务：补物品中文名、group_id、组中文名。"""
 
@@ -231,6 +265,7 @@ __all__ = [
     "TypeNamesGetter",
     "missing_meta_types",
     "missing_zh_groups",
+    "schedule_backfill",
     "fetch_type_meta",
     "fetch_group_names",
 ]

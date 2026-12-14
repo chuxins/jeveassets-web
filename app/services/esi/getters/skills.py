@@ -110,6 +110,15 @@ class SkillsGetter(BaseGetter):
                 )
             )
         db.commit()
+        # 新学的技能书通常还没有中文名。中文名任务是 24 小时 TTL，不在这里
+        # 提前排期的话，技能面板会挂着英文名等一整天。
+        try:
+            from app.services.esi.getters.type_names import schedule_backfill
+
+            if schedule_backfill(db, keep):
+                log.info("角色 %s 有技能缺中文名，已把 type_names 排到下一轮", character.name)
+        except Exception:  # noqa: BLE001  补名失败不该影响技能入库
+            log.debug("排期中文名补抓失败", exc_info=True)
         return written
 
 
@@ -148,6 +157,14 @@ class SkillQueueGetter(BaseGetter):
         for row in rows:
             db.add(SkillQueueItem(**row))
         db.commit()
+        # 队列里可能有还没学过的技能书，同样需要中文名
+        try:
+            from app.services.esi.getters.type_names import schedule_backfill
+
+            if schedule_backfill(db, {row["skill_id"] for row in rows}):
+                log.info("角色 %s 的技能队列有缺中文名的技能，已排期补抓", character.name)
+        except Exception:  # noqa: BLE001
+            log.debug("排期中文名补抓失败", exc_info=True)
         return len(rows)
 
 

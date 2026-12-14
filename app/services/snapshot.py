@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Sequence
 
-from sqlalchemy import delete, false, func, select
+from sqlalchemy import delete, false, func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -175,6 +175,9 @@ def take(
         character_ids = [c.id for c in db.scalars(select(Character))]
     results: list[SnapshotResult] = []
     for cid in character_ids:
+        character = db.get(Character, int(cid))
+        if character is None:
+            continue
         # 没资产的角色不记账，否则曲线里会多出一堆 0
         has_assets = db.scalar(
             select(func.count()).select_from(Asset).where(Asset.character_id == cid)
@@ -194,6 +197,9 @@ def take(
         )
         result.created = existed is None
         row = {
+            # 归属账号 + EVE 角色 ID：角色删了再加回来，靠这两列把历史接上
+            "user_id": character.user_id,
+            "esi_character_id": character.character_id,
             "character_id": result.character_id,
             "day": result.day,
             "mode": result.mode,
@@ -211,6 +217,8 @@ def take(
             [row],
             index_elements=["character_id", "day", "mode"],
             update_fields=[
+                "user_id",
+                "esi_character_id",
                 "total_value",
                 "wallet_balance",
                 "total_items",
@@ -231,21 +239,113 @@ def take(
         db.add_all(
             [
                 AssetSnapshotItem(
+                    user_id=character.user_id,
+                    esi_character_id=character.character_id,
                     character_id=result.character_id,
                     day=result.day,
                     mode=result.mode,
-                    type_id=row["type_id"],
-                    root_location_id=row["root_location_id"],
-                    quantity=row["quantity"],
-                    value=row["value"],
+                    type_id=item["type_id"],
+                    root_location_id=item["root_location_id"],
+                    quantity=item["quantity"],
+                    value=item["value"],
                 )
-                for row in _aggregate_items(db, result.character_id, mode)
+                for item in _aggregate_items(db, result.character_id, mode)
             ]
         )
         results.append(result)
     db.commit()
     _prune(db)
     return results
+
+
+def detach_character(db: Session, character: Character) -> int:
+    """角色被删：快照留着，只把「当前绑定」解掉。
+
+    快照的归属是账号（`user_id` + `esi_character_id`），`character_id` 只是
+    缓存下来的角色行主键。删角色时如果不解绑，外键级联会把历史一起带走，
+    「删了再加回同一个号」就接不上曲线了。
+    """
+    rows = int(
+        db.execute(
+            update(AssetSnapshot)
+            .where(AssetSnapshot.character_id == character.id)
+            .values(character_id=None)
+        ).rowcount
+        or 0
+    )
+    rows += int(
+        db.execute(
+            update(AssetSnapshotItem)
+            .where(AssetSnapshotItem.character_id == character.id)
+            .values(character_id=None)
+        ).rowcount
+        or 0
+    )
+    return rows
+
+
+def rebind_character(db: Session, character: Character) -> int:
+    """同一个 EVE 角色重新授权回同一个账号：把历史快照接回新的角色行。
+
+    `characters` 表的主键是自增的，「删掉再加回来」会拿到新主键，而快照里
+    记的是旧主键。这里按（账号, EVE 角色 ID）把无主的快照重新绑上。
+    """
+    rows = int(
+        db.execute(
+            update(AssetSnapshot)
+            .where(
+                AssetSnapshot.user_id == character.user_id,
+                AssetSnapshot.esi_character_id == character.character_id,
+                AssetSnapshot.character_id.is_(None),
+            )
+            .values(character_id=character.id)
+        ).rowcount
+        or 0
+    )
+    rows += int(
+        db.execute(
+            update(AssetSnapshotItem)
+            .where(
+                AssetSnapshotItem.user_id == character.user_id,
+                AssetSnapshotItem.esi_character_id == character.character_id,
+                AssetSnapshotItem.character_id.is_(None),
+            )
+            .values(character_id=character.id)
+        ).rowcount
+        or 0
+    )
+    if rows:
+        log.info("快照回绑：角色 %s 接回 %s 条历史（账号 %s）", character.name, rows, character.user_id)
+    return rows
+
+
+def drop_for_account(db: Session, user_id: int, esi_character_id: int) -> int:
+    """角色换到另一个账号：旧账号下的快照整体清掉，新账号从零开始记录。
+
+    对应需求「若被添加到新邮箱则删除旧快照重新建立新快照」。旧账号如果还在用，
+    它的曲线里不该再出现这个号的资产——那不是它的资产了。
+    """
+    rows = int(
+        db.execute(
+            delete(AssetSnapshot).where(
+                AssetSnapshot.user_id == user_id,
+                AssetSnapshot.esi_character_id == esi_character_id,
+            )
+        ).rowcount
+        or 0
+    )
+    rows += int(
+        db.execute(
+            delete(AssetSnapshotItem).where(
+                AssetSnapshotItem.user_id == user_id,
+                AssetSnapshotItem.esi_character_id == esi_character_id,
+            )
+        ).rowcount
+        or 0
+    )
+    if rows:
+        log.info("快照清理：账号 %s 的 EVE 角色 %s 历史已删除（%s 条）", user_id, esi_character_id, rows)
+    return rows
 
 
 def _prune(db: Session) -> int:

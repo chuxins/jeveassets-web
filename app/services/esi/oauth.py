@@ -93,8 +93,12 @@ def _error_detail(resp: httpx.Response) -> str:
     try:
         payload = resp.json()
     except ValueError:
-        text = re.sub(r"<[^>]+>", " ", resp.text[:2000])
-        return " ".join(text.split())[:200] or "（无正文）"
+        # HTML 错误页里通常夹着一堆 <script>（GTM 之类），先去脚本再去标签，
+        # 否则错误提示会变成半屏 JS 代码，用户根本看不出问题
+        text = re.sub(r"<script\b.*?</script>", " ", resp.text[:8000], flags=re.S | re.I)
+        text = re.sub(r"<[^>]+>", " ", text)
+        cleaned = " ".join(text.split())[:160]
+        return cleaned or f"EVE 返回了错误页（HTTP {resp.status_code}），未给出可读原因"
     if isinstance(payload, dict):
         err = payload.get("error") or ""
         desc = payload.get("error_description") or payload.get("message") or ""

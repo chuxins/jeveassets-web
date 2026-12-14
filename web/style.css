@@ -405,17 +405,40 @@ tr.expanded-child td { background: rgba(255, 255, 255, 0.015); }
 /* ---------- 未登录提示条 ---------- */
 .login-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   margin: 40px auto;
   padding: 18px 22px;
-  max-width: 520px;
+  max-width: 660px;
   border: 1px solid var(--line);
   border-radius: 10px;
   background: #0e1620;
   justify-content: center;
 }
 .login-bar #loginHint { color: var(--muted); font-size: 13px; }
+
+/* 邮箱账号：登录即划定「你能看到哪些角色」的边界 */
+.login-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  align-items: center;
+}
+.login-form input {
+  flex: 1 1 150px;
+  min-width: 120px;
+}
+.login-hint {
+  width: 100%;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+  min-height: 14px;
+}
+.login-hint.ok { color: var(--ok, #4ade80); }
+.login-hint.bad { color: var(--danger, #f87171); }
 
 /* ---------- 角色卡 ---------- */
 .char-cards {

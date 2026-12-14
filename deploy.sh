@@ -31,8 +31,8 @@ say "代码版本 $COMMIT"
 say "包大小 $(du -h "$TARBALL" | cut -f1)"
 
 # 确认包里没有敏感文件——不该有，但打包逻辑改过就该立刻发现
-if tar -tzf "$TARBALL" | grep -qE '^(\.env|data/)'; then
-    die "包里混进了 .env 或 data/，拒绝解压"
+if tar -tzf "$TARBALL" | grep -qE '^(\.env$|\.env\.(bak|pre|local)|data/)'; then
+    die "包里混进了 .env（或备份）或 data/，拒绝解压"
 fi
 
 # ---- 1. 记录依赖文件指纹（判断要不要 pip install）----

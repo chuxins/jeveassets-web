@@ -30,6 +30,20 @@ JITA_SYSTEM = 30000142
 TARGET_CATEGORIES = ("Ship", "Module", "Material", "Drone", "Charge", "Implant", "Fighter")
 
 
+def _free_demo_character_id(db: Session, user: User) -> int:
+    """给某个账号挑一个没被占用的演示角色 ID。
+
+    主演示号固定用 `DEMO_CHAR_ID`（保持老数据兼容）；它已经被别的账号占掉时，
+    按 user.id 派生一个，冲突就往后顺延。
+    """
+    if db.scalar(select(Character).where(Character.character_id == DEMO_CHAR_ID)) is None:
+        return DEMO_CHAR_ID
+    cid = DEMO_CHAR_ID + 100_000 + int(user.id or 0)
+    while db.scalar(select(Character).where(Character.character_id == cid)) is not None:
+        cid += 1
+    return cid
+
+
 def _ensure_locations(db: Session) -> list[Location]:
     presets = [
         (JITA_4_4, "Jita IV - Moon 4 - Caldari Navy Assembly Plant", 30000142, "Jita", 10000002, "The Forge", 0.946, "station"),
@@ -78,18 +92,33 @@ def _pick_types(db: Session, limit: int) -> list[ItemType]:
     return fallback
 
 
-def seed(db: Session, force_reset: bool = False) -> dict[str, int]:
-    user = db.scalar(select(User).where(User.display_name == "demo"))
+def seed(db: Session, force_reset: bool = False, user: User | None = None) -> dict[str, int]:
+    """灌演示数据。
+
+    `user` 给定时演示角色挂到这个账号下（邮箱账号登录后点「演示登录」就是这条路）；
+    不给则维持老行为：找/建 `display_name="demo"` 的单操作者账号。
+    """
     if user is None:
-        user = User(display_name="demo")
-        db.add(user)
-        db.flush()
+        user = db.scalar(select(User).where(User.display_name == "demo"))
+        if user is None:
+            user = User(display_name="demo")
+            db.add(user)
+            db.flush()
 
     character = db.scalar(select(Character).where(Character.character_id == DEMO_CHAR_ID))
+    if character is not None and character.user_id != user.id:
+        # 演示角色已经被别的账号占了（多邮箱部署），给这个账号发一个独立角色，
+        # character_id 不能重复（有唯一约束）
+        character = None
     if character is None:
+        character = db.scalar(
+            select(Character).where(Character.user_id == user.id).order_by(Character.id).limit(1)
+        )
+    if character is None:
+        new_cid = _free_demo_character_id(db, user)
         character = Character(
             user_id=user.id,
-            character_id=DEMO_CHAR_ID,
+            character_id=new_cid,
             name="Demo Trader",
             corporation_id=DEMO_CORP_ID,
             corporation_name="Demo Logistics",
@@ -105,6 +134,13 @@ def seed(db: Session, force_reset: bool = False) -> dict[str, int]:
     if force_reset:
         db.query(Asset).filter(Asset.character_id == character.id).delete()
         db.commit()
+
+    # 演示 token 也要续命：进程跑过一小时后旧 token 会过期，调度器抓取失败
+    # 把角色标成 invalid，界面上就会出现「授权失效」——演示数据不该有这种状态。
+    character.refresh_token = encrypt_str("mock-refresh-token")
+    character.access_token = encrypt_str("mock-access-token")
+    character.token_expires = utcnow() + timedelta(hours=1)
+    character.invalid = False
 
     existing = int(db.scalar(select(func.count()).select_from(Asset).where(Asset.character_id == character.id)) or 0)
     if existing:

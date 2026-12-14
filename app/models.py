@@ -22,9 +22,17 @@ from app.db import Base, utcnow
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (UniqueConstraint("email", name="uq_users_email"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     display_name: Mapped[str] = mapped_column(String(64), default="operator")
+    # 账号标识。EVE SSO 的 JWT 里没有邮箱（只有 sub/name/owner/scope），
+    # 所以邮箱只能是本地账号层：一个邮箱 = 一套角色视图。
+    # 为空 = 邮箱体系上线前的老账号，可见性仍按设备过滤（见 deps.user_characters）。
+    email: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    # scrypt 哈希，格式 scrypt$n$r$p$salt_b64$hash_b64。为空 = 还没设密码。
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     settings_json: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
@@ -211,6 +219,11 @@ class AssetSnapshot(Base):
 
     按角色 × 天存一份汇总（不是存每一行资产，那样 20 万行乘 365 天撑不住）。
     明细按品类拆进 `by_category_json`，够画堆叠图和看「哪个品类涨得多」。
+
+    **归属是账号（邮箱），不是 `characters` 那一行**：角色被删掉再加回同一个
+    EVE 号，历史曲线要能接着画，所以快照留着、只把 `character_id` 解绑（NULL）；
+    换到别的邮箱账号才整体清空重来。`esi_character_id` 是跨「删除—重加」
+    稳定的身份，`user_id` 用来判断这条快照归谁。
     """
 
     __tablename__ = "asset_snapshots"
@@ -219,9 +232,16 @@ class AssetSnapshot(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    character_id: Mapped[int] = mapped_column(
-        ForeignKey("characters.id", ondelete="CASCADE"), index=True
+    # 归属账号。角色删除后这列还在，快照因此不会跟着消失。
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
     )
+    # 当前绑定的角色行；角色被删时置 NULL，同一个号重新授权时再绑回来。
+    character_id: Mapped[int | None] = mapped_column(
+        ForeignKey("characters.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    # EVE 角色 ID：跨越「同一个号删了又加」保持不变
+    esi_character_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
     # 日期（UTC 00:00），按天去重；同一天同一估值模式只留一条
     day: Mapped[datetime] = mapped_column(DateTime, index=True)
     mode: Mapped[str] = mapped_column(String(24), default="sell_avg")
@@ -280,6 +300,10 @@ class AssetSnapshotItem(Base):
 
     保留期比汇总短（见 `snapshot.DETAIL_KEEP_DAYS`）：明细可以滚掉，曲线不能。
     `root_location_id` 用 0 表示未知地点，不用 NULL，否则 SQLite 里唯一约束失效。
+
+    和汇总表一样，归属看 `user_id` + `esi_character_id`，`character_id` 只是
+    当前绑定的角色行（角色被删时置 NULL），这样「删了再加回同一个号」还能
+    回答「这几天东西变了哪些」。
     """
 
     __tablename__ = "asset_snapshot_items"
@@ -292,9 +316,13 @@ class AssetSnapshotItem(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    character_id: Mapped[int] = mapped_column(
-        ForeignKey("characters.id", ondelete="CASCADE"), index=True
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
     )
+    character_id: Mapped[int | None] = mapped_column(
+        ForeignKey("characters.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    esi_character_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
     day: Mapped[datetime] = mapped_column(DateTime)
     mode: Mapped[str] = mapped_column(String(24), default="sell_avg")
     type_id: Mapped[int] = mapped_column(BigInteger, index=True)

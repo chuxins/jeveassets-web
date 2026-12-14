@@ -8,5 +8,7 @@ data/
 *.db-shm
 .env
 .pytest_cache/
+_sde/
+logs/
 .idea/
 .vscode/

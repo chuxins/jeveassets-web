@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from urllib.parse import parse_qs, urlparse
 
@@ -54,6 +55,15 @@ def main() -> int:
 
         print("== 认证（mock）==")
         r = c.post("/auth/mock")
+        if r.status_code == 403 and "邮箱" in (r.text or ""):
+            # 邮箱账号启用后演示登录不再免密可用，需要先账号登录。
+            # 用环境变量提供测试账号：JEVE_TEST_EMAIL / JEVE_TEST_PASSWORD
+            email = os.environ.get("JEVE_TEST_EMAIL", "")
+            password = os.environ.get("JEVE_TEST_PASSWORD", "")
+            if email and password:
+                rr = c.post("/auth/email/login", json={"email": email, "password": password})
+                check("邮箱登录", rr.status_code == 200, str(rr.status_code))
+                r = c.post("/auth/mock")
         if r.status_code == 403:
             real_mode_checks(c, "http://localhost/callback")
             print()

@@ -216,21 +216,45 @@ def optional_user(
     return user
 
 
-def user_characters(db: Session, user: User) -> list[Character]:
-    """当前设备能看到的角色。
+def scope_by_device(user: User) -> bool:
+    """这个账号的可见性要不要按设备过滤。
 
-    角色绑定在授权它的那台设备上（`Character.device_id`），所以换一台设备
-    就看不到别人的角色——这就是「设备隔离」的可见性那一半。
+    三种模式（`SCOPE_MODE`）：
+
+    - `auto`（默认）：有邮箱 → 按邮箱（跨设备一致）；没邮箱的老账号 → 按设备；
+    - `email`：一律按邮箱，无邮箱账号当单一操作者，看全部；
+    - `device`：保留老行为，一律按设备。
+    """
+    mode = (settings.scope_mode or "auto").strip().lower()
+    if mode == "device":
+        return True
+    if mode == "email":
+        return False
+    return not bool(getattr(user, "email", None))
+
+
+def user_characters(db: Session, user: User) -> list[Character]:
+    """当前账号能看到的角色。
+
+    隔离有两种维度，按账号情况自动选择：
+
+    - **邮箱账号**（`User.email` 非空）：角色挂在 user_id 上，认账号不认设备。
+      同一个邮箱换台电脑、换个浏览器登录，看到的还是同一套角色——这解决了
+      「换设备就看不到自己的号」的老毛病，也让不同邮箱之间天然互不可见。
+    - **老账号**（没有邮箱）：角色绑定在授权它的那台设备上
+      （`Character.device_id`），换设备就看不到别人的角色。
 
     抓取不经过这里，调度器照旧抓所有角色，数据不会因为你不看它就变旧。
 
-    `device_id` 为空的老角色（设备隔离上线之前加的）在**授权回调**里认领，
-    这里不做认领——两个设备同时访问会互相抢。
+    `device_id` 为空的老角色在**授权回调**里认领，这里不做认领——两个设备
+    同时访问会互相抢。
     """
-    device_id = getattr(user, "_device_id", None)
     rows = list(
         db.scalars(select(Character).where(Character.user_id == user.id).order_by(Character.id))
     )
+    if not scope_by_device(user):
+        return rows
+    device_id = getattr(user, "_device_id", None)
     if device_id is None:
         # 没有设备上下文（CLI 脚本、测试）→ 不过滤
         return rows
