@@ -121,9 +121,9 @@ async function probeLoginOptions() {
   try {
     const health = await api("/healthz");
     state.health = health;
-    $("loginHint").textContent = health.mock_mode
-      ? "未登录 · Mock 模式（可直接用演示数据）"
-      : "未登录 · 先登录邮箱账号，再授权 EVE 角色";
+    // Mock 模式下提示可以用演示数据；真实模式由 loadEmailStatus 的卡片说明负责，
+    // 这里不再写「未登录 · …」，否则卡片里会冒出两行重复的状态文字
+    if (health.mock_mode) setEmailHint("Mock 模式：也可以直接用演示数据登录", "");
     // 后端开了 MOCK_MODE 才生成「演示登录」；生产环境连按钮都不会出现
     if (health.mock_mode) ensureMockLoginButton();
   } catch (_) {
@@ -139,18 +139,20 @@ async function probeLoginOptions() {
  */
 function ensureMockLoginButton() {
   if ($("btnMockLogin")) return;
-  const bar = $("loginBar");
-  if (!bar) return;
+  // 挂到卡片底部（切换区后面），不然会飘在卡片外面破坏居中布局
+  const host = document.querySelector("#emailForm .login-switch") || $("loginBar");
+  if (!host) return;
   const btn = document.createElement("button");
   btn.id = "btnMockLogin";
   btn.type = "button";
-  btn.className = "btn ghost";
+  btn.className = "btn ghost tiny";
+  btn.style.marginLeft = "6px";
   btn.title = "用演示数据登录（不需要 EVE 授权）";
   btn.textContent = "演示登录";
   btn.addEventListener("click", () =>
     doMockLogin().catch((err) => pushLog("error", String(err.message || err)))
   );
-  bar.appendChild(btn);
+  host.appendChild(btn);
 }
 
 /**
