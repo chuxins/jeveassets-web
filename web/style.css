@@ -448,8 +448,17 @@ tr.expanded-child td { background: rgba(255, 255, 255, 0.015); }
   color: var(--muted);
   margin-bottom: 6px;
 }
+/* 两个输入框必须等宽：单行 input 默认按内容宽度收缩，会和密码行对不齐 */
+.field > .control {
+  width: 100%;
+  box-sizing: border-box;
+}
 .field-row { display: flex; gap: 8px; align-items: center; }
-.field-row .control { flex: 1 1 auto; min-width: 0; }
+.field-row > .control {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: auto;
+}
 .login-submit {
   width: 100%;
   margin-top: 6px;

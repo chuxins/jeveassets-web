@@ -110,12 +110,34 @@ class TestSessionModel(unittest.TestCase):
         found = self.db.get(UserSession, row.id)
         self.assertIsNotNone(found.revoked_at)
 
-    def test_device_binding_mismatch(self) -> None:
-        """cookie 抄到另一台机器：session id 对、device id 不对 → 必须判无效。"""
+    def test_device_binding_is_off_by_default(self) -> None:
+        """默认不把会话钉在设备上：换浏览器、device cookie 丢了都还能继续用。"""
+        from app.api.deps import _resolve
+        from app.core.config import settings as app_settings
+
         row = self._session(device_id="device-A")
-        # 模拟另一台设备的 device cookie
-        other_device = "device-B"
-        self.assertNotEqual(other_device, row.device_id)
+        saved = app_settings.device_binding
+        app_settings.device_binding = False
+        try:
+            user, _session, reject = _resolve(self.db, row.id, None)
+        finally:
+            app_settings.device_binding = saved
+        self.assertIsNotNone(user, f"默认配置下不该因设备不同被拒（reject={reject}）")
+
+    def test_device_binding_can_be_reenabled(self) -> None:
+        """DEVICE_BINDING=1 回到严格模式：device cookie 不匹配就判无效。"""
+        from app.api.deps import _resolve
+        from app.core.config import settings as app_settings
+
+        row = self._session(device_id="device-A")
+        saved = app_settings.device_binding
+        app_settings.device_binding = True
+        try:
+            user, _session, reject = _resolve(self.db, row.id, None)
+        finally:
+            app_settings.device_binding = saved
+        self.assertIsNone(user)
+        self.assertEqual(reject, "device_mismatch")
 
     def test_single_device_revokes_others(self) -> None:
         """单设备模式：新会话建立时把同账号其他活跃会话作废。"""

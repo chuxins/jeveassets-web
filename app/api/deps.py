@@ -143,10 +143,13 @@ def _resolve(
     if utcnow() - session.created_at >= timedelta(seconds=settings.session_max_age):
         return None, session, "expired"
 
-    # 设备绑定：cookie 被搬到别的设备时 device cookie 不匹配，直接判无效
-    known = read_device(raw_device)
-    if not known or known != session.device_id:
-        return None, session, "device_mismatch"
+    # 设备绑定默认关闭：换浏览器、清 cookie、换手机都不该把会话判死。
+    # 身份边界是邮箱账号；device 只用来在「设备」面板里认人。
+    # 需要严格模式（cookie 抄到别处即失效）时设 DEVICE_BINDING=1。
+    if settings.device_binding:
+        known = read_device(raw_device)
+        if not known or known != session.device_id:
+            return None, session, "device_mismatch"
 
     user = db.get(User, session.user_id)
     if user is None:

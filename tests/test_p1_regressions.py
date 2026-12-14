@@ -53,15 +53,22 @@ class P1Tests(unittest.TestCase):
         self.app.dependency_overrides[current_user] = lambda: self.user
 
     def test_session_requires_valid_device_and_server_age(self):
+        """设备绑定是可选严格模式（DEVICE_BINDING=1）时才成立。"""
         row = UserSession(id='session', user_id=self.user.id, device_id='d0')
         self.db.add(row)
         self.db.commit()
-        for device in (None, 'tampered', sign_device('d1')):
-            self.assertIsNone(_resolve(self.db, row.id, device)[0])
-        self.assertIsNotNone(_resolve(self.db, row.id, sign_device('d0'))[0])
-        row.created_at = utcnow() - timedelta(seconds=settings.session_max_age + 1)
-        self.db.commit()
-        self.assertEqual(_resolve(self.db, row.id, sign_device('d0'))[2], 'expired')
+
+        saved = settings.device_binding
+        settings.device_binding = True
+        try:
+            for device in (None, 'tampered', sign_device('d1')):
+                self.assertIsNone(_resolve(self.db, row.id, device)[0])
+            self.assertIsNotNone(_resolve(self.db, row.id, sign_device('d0'))[0])
+            row.created_at = utcnow() - timedelta(seconds=settings.session_max_age + 1)
+            self.db.commit()
+            self.assertEqual(_resolve(self.db, row.id, sign_device('d0'))[2], 'expired')
+        finally:
+            settings.device_binding = saved
 
     def test_mock_login_route_is_absent_when_mock_disabled(self):
         """生产（MOCK_MODE=0）里这条路由根本不该注册，而不是回 403。"""

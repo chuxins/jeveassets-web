@@ -12,7 +12,7 @@
       <span class="logo">◈</span>
       <div>
         <h1>EVE资产管理器</h1>
-        <p class="sub" id="brandSub">jEveAssets 的 Web 重写版</p>
+        <p class="sub" id="brandSub"></p>
       </div>
     </div>
     <div class="topbar-actions">
@@ -46,7 +46,7 @@
 
   <!-- 未登录：邮箱账号是角色隔离的边界（一个邮箱 = 一套角色） -->
   <div id="loginBar" class="login-bar" hidden>
-    <form id="emailForm" class="login-box" autocomplete="on" novalidate>
+    <form id="emailForm" class="login-box" autocomplete="off" novalidate>
       <div class="login-head">
         <span class="login-logo">◈</span>
         <div>
@@ -57,15 +57,16 @@
 
       <label class="field">
         <span class="field-label">邮箱</span>
-        <input id="emailInput" class="control" type="email" name="email"
-               placeholder="you@example.com" autocomplete="username" required />
+        <input id="emailInput" class="control" type="email" name="jeve-email"
+               placeholder="you@example.com" autocomplete="off" autocapitalize="off"
+               spellcheck="false" required />
       </label>
 
       <label class="field">
         <span class="field-label">密码</span>
         <span class="field-row">
-          <input id="passwordInput" class="control" type="password" name="password"
-                 placeholder="密码" autocomplete="current-password" required />
+          <input id="passwordInput" class="control" type="password" name="jeve-password"
+                 placeholder="密码" autocomplete="new-password" required />
           <button class="btn ghost tiny" type="button" id="btnTogglePwd" title="显示 / 隐藏密码">显示</button>
         </span>
       </label>

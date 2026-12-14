@@ -216,7 +216,9 @@ function setEmailMode(mode) {
   if (switchHint) switchHint.textContent = isRegister ? "已经有账号了？" : "还没有账号？";
   if (toggle) toggle.textContent = isRegister ? "返回登录" : "立即注册";
   if (pwd) {
-    pwd.autocomplete = isRegister ? "new-password" : "current-password";
+    // 一律 new-password：登录模式下用 current-password 会被浏览器当场自动填充，
+    // 用户看到的就是「输入框里带着默认值」
+    pwd.autocomplete = "new-password";
     pwd.minLength = isRegister ? minLen : 1;
     pwd.placeholder = isRegister ? `至少 ${minLen} 位` : "密码";
   }
@@ -284,7 +286,33 @@ async function submitEmailForm(ev) {
   }
 }
 
+let credentialsCleared = false;
+
+function clearCredentialFields() {
+  for (const id of ["emailInput", "passwordInput"]) {
+    const el = $(id);
+    if (el) el.value = "";
+  }
+}
+
+/**
+ * 清掉浏览器自动填进来的「默认值」。
+ *
+ * 典型场景：Chrome 把上次登录的站点地址/旧密码直接填进框里（我这边实测邮箱框
+ * 被填成 `https://eve-toolsbot.com`），用户以为那是默认值。input 已经设了
+ * autocomplete=off，但 Chrome 不一定听；渲染后是异步填充的，所以清两次。
+ * 只在页面初始化时清一次，登录失败重试时不会把用户刚输入的内容抹掉。
+ */
+function clearAutofilledCredentials() {
+  if (credentialsCleared) return;
+  credentialsCleared = true;
+  clearCredentialFields();
+  setTimeout(clearCredentialFields, 60);
+  setTimeout(clearCredentialFields, 300);
+}
+
 async function loadEmailStatus() {
+  clearAutofilledCredentials();
   try {
     const body = await fetch("/auth/email/status", { credentials: "same-origin" }).then((r) => r.json());
     const data = body.data || {};
