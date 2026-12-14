@@ -187,6 +187,9 @@ async function doLogout() {
 // 不同邮箱互相看不见，也抢不走对方授权过的角色。
 let emailMode = "login"; // login | register
 
+// 前端还没有改密界面（后端接口在，只是没做入口），登录/注册成功后统一提醒一次
+const PASSWORD_NOTICE = "暂无修改密码功能，请记住你的账号和密码";
+
 function setEmailHint(text, kind = "") {
   const hint = $("emailHint");
   if (!hint) return;
@@ -272,10 +275,14 @@ async function submitEmailForm(ev) {
       ? `（已接管历史账号的 ${body.adopted_characters || 0} 个角色）`
       : "";
     setEmailHint(`已登录 ${who}${adopted}`, "ok");
+    // 前端还没有改密入口（后端 /auth/email/password 是好的，只是没界面），
+    // 所以登录/注册成功后先把这句话摆在用户面前，确认了再进主界面。
+    // alert 是阻塞的：用户不点「确定」，下面的 reload 不会执行。
+    window.alert(PASSWORD_NOTICE);
     // 会话在 cookie 里，重载后由 boot() 重新拉 /api/me，比手工补状态干净
     setTimeout(() => {
       if (typeof location.reload === "function") location.reload();
-    }, 250);
+    }, 60);
   } catch (err) {
     setEmailHint(String(err.message || err), "bad");
   } finally {
