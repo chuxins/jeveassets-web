@@ -1741,7 +1741,7 @@ async function loadSkills() {
 
   const showAllBtn = $("btnSkillShowAll");
   if (showAllBtn) {
-    showAllBtn.textContent = state.skillShowAll ? "只看已训练" : "显示未学习技能";
+    showAllBtn.textContent = state.skillShowAll ? "只看已训练" : "显示未吸收技能";
     showAllBtn.classList.toggle("primary", Boolean(state.skillShowAll));
   }
 
@@ -1850,14 +1850,19 @@ function skillRowHtml(s, queueMap) {
     text = `训练中 → ${queued.finished_level}${skillQueueLeft(queued.finish_date)}`;
     cls = "queue";
   } else if (trained <= 0) {
-    text = "未学习";
+    // 技能书没吃/没学：玩家口语里就是「未吸收」
+    text = "未吸收";
     cls = "off";
+  } else if ((s.active_level || 0) < trained) {
+    // 训练过但当前没生效（被剥离、没重新分配等）
+    text = `未生效 · 已训练 ${trained} 级`;
+    cls = "warn";
   } else if (trained >= 5) {
     text = "✓ 已满级";
     cls = "done";
   }
   const flag =
-    trained > 0 && trained !== s.active_level
+    !queued && trained > 0 && (s.active_level || 0) < trained
       ? `<span class="flag" title="已训练 ${trained} 级，当前只生效 ${s.active_level} 级">⚠</span>`
       : "";
   const sp = s.skillpoints ? ` · ${fmtInt(s.skillpoints)} SP` : "";
