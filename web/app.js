@@ -1848,12 +1848,22 @@ function skillQueueLeft(finishDate) {
   return ` · 剩余 ${fmtDuration(ms / 1000)}`;
 }
 
-/** 卡片折叠：每张卡片独立开合，可以同时展开好几组。 */
+/** 卡片折叠：手风琴，展开一张时其他卡片自动收起；再点同一张就是收起。 */
 function toggleSkillGroup(group) {
   if (!group) return;
-  if (state.skillOpen.has(group)) state.skillOpen.delete(group);
-  else state.skillOpen.add(group);
+  const wasOpen = state.skillOpen.has(group);
+  state.skillOpen.clear();
+  if (!wasOpen) state.skillOpen.add(group);
   renderSkillCards();
+  if (!wasOpen) {
+    // 展开后卡片会占满整行、把下面的卡片推走，把它滚进视野免得找不到
+    const el = [...document.querySelectorAll("#skillGroups .skill-tile-wrap")].find(
+      (node) => node.dataset && node.dataset.group === group
+    );
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  }
 }
 
 /** 「3 天 4 小时」这种时长，比秒数好读。 */
