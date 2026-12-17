@@ -1704,26 +1704,54 @@ async function loadComparison() {
 }
 
 // ---------- 技能（组卡片只做选择器，选中的组在下面单独展开） ----------
+/**
+ * 技能列表分页拉全。
+ *
+ * 后端 `/api/skills` 单页上限 500 条，而「全部角色」时一个账号轻松超过 900 条
+ * （6 个号 × 150+）。以前只取第一页，组卡片按全量统计显示数量，点进去却没有
+ * 对应的技能行——就是「列表不全」的来源。这里循环翻页直到拿满 total。
+ */
+async function fetchAllSkillRows(baseParams) {
+  const rows = [];
+  let summary = null;
+  let page = 1;
+  while (page <= 20) {
+    const params = new URLSearchParams(baseParams);
+    params.set("page", String(page));
+    params.set("page_size", "500");
+    const body = await api("/api/skills?" + params.toString());
+    if (!summary) summary = body.summary || {};   // 统计/队列/未吸收都是全量的，取第一份即可
+    const chunk = body.data || [];
+    rows.push(...chunk);
+    const total = Number(body.meta?.total ?? rows.length);
+    if (!chunk.length || rows.length >= total) break;
+    page += 1;
+  }
+  return { rows, summary: summary || {} };
+}
+
 async function loadSkills() {
   const panel = $("skillPanel");
   // 跟随全局角色选择（顶部下拉 / 点角色卡），两处各管各的会让人以为「点了卡片没反应」
-  const params = new URLSearchParams({ page_size: "500" });
+  const params = new URLSearchParams();
   if (state.characterId) params.set("character_id", state.characterId);
   // 默认只拉训练过的；点「显示未吸收技能」才把 0 级的也拉回来
   params.set("only_trained", state.skillShowAll ? "false" : "true");
 
-  let body;
+  let rows;
+  let sum;
   try {
-    body = await api("/api/skills?" + params.toString());
+    const fetched = await fetchAllSkillRows(params);
+    rows = fetched.rows;
+    sum = fetched.summary;
   } catch (_) {
     panel.hidden = true;
     return;
   }
   panel.hidden = false;
 
-  const sum = body.summary || {};
   state.skillGroups = sum.by_group || [];
-  state.skillRows = body.data || [];
+  state.skillRows = rows;
   state.skillQueue = sum.queue || [];
   // 背包里还没吸收的技能书（ESI 的 /skills/ 不会返回它们）
   state.skillUnabsorbed = sum.unabsorbed || [];
