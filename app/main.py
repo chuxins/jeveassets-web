@@ -94,6 +94,7 @@ from app.api.routes import meta as meta_routes  # noqa: E402
 from app.api.routes import prices as price_routes  # noqa: E402
 from app.api.routes import comparison as comparison_routes  # noqa: E402
 from app.api.routes import skills as skill_routes  # noqa: E402
+from app.api.routes import sessions as session_routes  # noqa: E402
 from app.api.routes import settings as setting_routes  # noqa: E402
 from app.api.routes import snapshots as snapshot_routes  # noqa: E402
 from app.api.routes import update as update_routes  # noqa: E402
@@ -103,6 +104,7 @@ from app.api.routes import wallet as wallet_routes  # noqa: E402
 app.include_router(ai_routes.router)
 app.include_router(account_routes.router)
 app.include_router(auth_routes.router)
+app.include_router(session_routes.router)
 app.include_router(character_routes.router)
 app.include_router(assets_routes.router)
 app.include_router(update_routes.router)
