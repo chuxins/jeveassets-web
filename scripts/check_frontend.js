@@ -960,19 +960,17 @@ async function runChecks() {
     const cmpRows = cmp && Array.isArray(cmp._children) ? cmp._children.length : 0;
     checks.push(["对比表格", cmpRows === 2, `${cmpRows} 行`]);
 
-    const sk = store.get("skillList");
-    const skHtml = sk ? String(sk._html || sk.innerHTML || "") : "";
-    const skRows = (skHtml.match(/class="skill-row"/g) || []).length;
-    checks.push(["技能列表", skRows === 2, `${skRows} 行`]);
+    const groups = store.get("skillGroups");
+    const groupHtml = groups ? String(groups.innerHTML || "") : "";
+    // 默认折叠：只出组卡片，不展开技能行
+    const tiles = (groupHtml.match(/class="skill-tile-wrap/g) || []).length;
+    checks.push(["技能组卡片", tiles === 2, `${tiles} 张`]);
+    const folded = !groupHtml.includes("skill-tile-body");
+    checks.push(["技能默认折叠", folded, folded ? "只显示组卡片" : "默认就展开了技能行"]);
 
     const spEl = store.get("skillTotalSp");
     const spText = spEl ? String(spEl.textContent || "") : "";
     checks.push(["技能总点数", spText.length > 0, spText || "缺总技能点"]);
-
-    const groups = store.get("skillGroups");
-    const groupHtml = groups ? String(groups.innerHTML || "") : "";
-    const hasGroups = groupHtml.includes("skill-tile");
-    checks.push(["技能分组", hasGroups, hasGroups ? "已渲染技能组" : "缺分组"]);
   }
 
   // 点角色卡 → 技能面板必须跟着切到那个角色（不能还用「全部」）

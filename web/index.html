@@ -153,7 +153,7 @@
       </div>
     </section>
 
-    <!-- 技能：布局参考游戏内技能目录（组网格 + 技能行 + 右侧状态） -->
+    <!-- 技能：默认只看组卡片，点开某组才展开该组技能（布局参考游戏内技能目录） -->
     <section class="trend skill-panel" id="skillPanel" hidden>
       <div class="skill-top">
         <div class="skill-title">
@@ -162,17 +162,16 @@
           <span class="hint small" id="skillScope"></span>
         </div>
         <div class="skill-tools">
-          <select id="skillGroupFilter" class="control" title="按技能组筛选">
-            <option value="">全部技能</option>
-          </select>
-          <input id="skillSearch" class="control" type="search" placeholder="搜索技能" autocomplete="off" />
+          <input id="skillSearch" class="control" type="search" placeholder="搜索技能 / 分组" autocomplete="off" />
+          <button id="btnSkillShowAll" class="btn ghost small" title="连没训练过的技能一起列出来">
+            显示未学习技能
+          </button>
           <button id="btnSkillQueue" class="btn ghost small" title="训练队列">训练队列</button>
         </div>
       </div>
 
       <div class="skill-groups" id="skillGroups"></div>
 
-      <div class="skill-list" id="skillList"></div>
       <div class="journal-empty" id="skillEmpty" hidden>
         还没有技能数据。技能需要 <code>esi-skills.read_skills.v1</code> 权限，
         老角色要重新「＋ 添加角色」授权一次。

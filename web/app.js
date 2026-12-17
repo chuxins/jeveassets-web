@@ -27,6 +27,13 @@ const state = {
   charRows: [],
   contractFilter: "active",
   loading: false,
+  // 技能面板：哪几组是展开的、是否连未学习技能一起列、搜索词
+  skillOpen: new Set(),
+  skillShowAll: false,
+  skillQuery: "",
+  skillGroups: [],
+  skillRows: [],
+  skillQueue: [],
 };
 
 const $ = (id) => document.getElementById(id);
@@ -1695,13 +1702,14 @@ async function loadComparison() {
   });
 }
 
-// ---------- 技能（布局参考游戏内技能目录：组网格 + 技能行 + 右侧状态） ----------
+// ---------- 技能（默认只看组卡片，点开某组才展开该组技能） ----------
 async function loadSkills() {
   const panel = $("skillPanel");
-  // 跟随全局角色选择（顶部下拉 / 点角色卡），不再维护独立的下拉：
-  // 两处各管各的会让人以为「点了卡片没反应」
+  // 跟随全局角色选择（顶部下拉 / 点角色卡），两处各管各的会让人以为「点了卡片没反应」
   const params = new URLSearchParams({ page_size: "500" });
   if (state.characterId) params.set("character_id", state.characterId);
+  // 默认只拉训练过的；点「显示未学习技能」才把 0 级的也拉回来
+  params.set("only_trained", state.skillShowAll ? "false" : "true");
 
   let body;
   try {
@@ -1713,10 +1721,9 @@ async function loadSkills() {
   panel.hidden = false;
 
   const sum = body.summary || {};
-  const groups = sum.by_group || [];
-  state.skillGroups = groups;
-  state.skillQueue = sum.queue || [];
+  state.skillGroups = sum.by_group || [];
   state.skillRows = body.data || [];
+  state.skillQueue = sum.queue || [];
 
   // 顶部：大标题 + 总技能点，和游戏里一样
   $("skillTotalSp").textContent = fmtInt(sum.total_sp || 0);
@@ -1732,77 +1739,105 @@ async function loadSkills() {
     .filter(Boolean)
     .join(" · ");
 
-  // 组下拉：重建时保留当前选中，避免刷新后跳回「全部技能」
-  const sel = $("skillGroupFilter");
-  const current = state.skillGroup || "";
-  sel.innerHTML =
-    `<option value="">全部技能</option>` +
-    groups
-      .map((g) => `<option value="${escapeHtml(g.group)}">${escapeHtml(g.group)}（${fmtInt(g.skills || 0)}）</option>`)
-      .join("");
-  sel.value = current;
-
-  // 组网格：一组一块，左边图标、右边已训练数量（游戏里就是这个形状）
-  $("skillGroups").innerHTML = groups
-    .map((g) => {
-      const on = g.group === current;
-      return `<button type="button" class="skill-tile${on ? " active" : ""}" data-group="${escapeHtml(g.group)}"
-                      title="${escapeHtml(g.group)} · ${fmtInt(g.sp)} SP">
-        <span class="skill-tile-icon">${escapeHtml(String(g.group || "?").slice(0, 1))}</span>
-        <span class="skill-tile-name">${escapeHtml(g.group)}</span>
-        <span class="skill-tile-count">${fmtInt(g.skills || 0)}</span>
-      </button>`;
-    })
-    .join("");
-
-  renderSkillRows();
-}
-
-function renderSkillRows() {
-  const rows = state.skillRows || [];
-  const queueMap = new Map((state.skillQueue || []).map((q) => [String(q.skill_id), q]));
-  const group = state.skillGroup || "";
-  const query = (state.skillQuery || "").trim().toLowerCase();
-  const list = rows.filter(
-    (s) =>
-      (!group || s.group === group) &&
-      (!query || String(s.name || "").toLowerCase().includes(query))
-  );
-
-  $("skillEmpty").hidden = list.length > 0;
-  const host = $("skillList");
-  if (!list.length) {
-    host.innerHTML = "";
-    return;
+  const showAllBtn = $("btnSkillShowAll");
+  if (showAllBtn) {
+    showAllBtn.textContent = state.skillShowAll ? "只看已训练" : "显示未学习技能";
+    showAllBtn.classList.toggle("primary", Boolean(state.skillShowAll));
   }
 
-  host.innerHTML = list
-    .map((s) => {
-      const queued = queueMap.get(String(s.skill_id));
-      const levels = [1, 2, 3, 4, 5]
-        .map((n) => `<i class="${n <= (s.trained_level || 0) ? "on" : ""}"></i>`)
-        .join("");
-      let stateText = `Lv${s.active_level || 0}`;
-      let stateCls = "";
-      if (queued) {
-        stateText = `训练中 → ${queued.finished_level}${skillQueueLeft(queued.finish_date)}`;
-        stateCls = "queue";
-      } else if ((s.trained_level || 0) >= 5) {
-        stateText = "✓ 已满级";
-        stateCls = "done";
-      }
-      const flag =
-        s.trained_level !== s.active_level
-          ? `<span class="flag" title="已训练 ${s.trained_level} 级，当前只生效 ${s.active_level} 级">⚠</span>`
-          : "";
-      return `<div class="skill-row">
-        <span class="skill-name" title="${escapeHtml(s.name)}">${escapeHtml(s.name)}${flag}</span>
-        <span class="skill-levels" title="已训练 ${s.trained_level} / 5">${levels}</span>
-        <span class="skill-sp-cell">${fmtInt(s.skillpoints)}</span>
-        <span class="skill-state ${stateCls}">${stateText}</span>
-      </div>`;
-    })
+  renderSkillCards();
+}
+
+/** 把技能按组归拢一次，卡片和展开内容都用这份结果。 */
+function skillRowsByGroup() {
+  const map = new Map();
+  for (const s of state.skillRows || []) {
+    const key = s.group || "未分组";
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(s);
+  }
+  return map;
+}
+
+function renderSkillCards() {
+  const host = $("skillGroups");
+  const groups = state.skillGroups || [];
+  const byGroup = skillRowsByGroup();
+  // 「显示未学习技能」时，可能出现整个组都还没学过的技能：by_group 里没有这个组，
+  // 但 data 里有它的技能。补出卡片，否则那些技能根本看不到。
+  const known = new Set(groups.map((g) => g.group || "未分组"));
+  const extras = [...byGroup.keys()]
+    .filter((key) => !known.has(key))
+    .map((key) => ({ group: key, skills: 0, sp: 0 }));
+  const allGroups = [...groups, ...extras];
+  const queueMap = new Map((state.skillQueue || []).map((q) => [String(q.skill_id), q]));
+  const query = (state.skillQuery || "").trim().toLowerCase();
+
+  const cards = [];
+  for (const g of allGroups) {
+    const key = g.group || "未分组";
+    const skills = byGroup.get(key) || [];
+    const open = state.skillOpen.has(key);
+    // 搜索：组名命中，或组里任一技能名命中
+    const groupHit = !query || key.toLowerCase().includes(query);
+    const skillHit = Boolean(query) && skills.some((s) => String(s.name || "").toLowerCase().includes(query));
+    if (!groupHit && !skillHit) continue;
+
+    const shown = groupHit
+      ? skills
+      : skills.filter((s) => String(s.name || "").toLowerCase().includes(query));
+    const bodyHtml = open
+      ? `<div class="skill-tile-body">${
+          shown.length
+            ? shown.map((s) => skillRowHtml(s, queueMap)).join("")
+            : `<div class="skill-row"><span class="skill-name muted">这一组没有匹配的技能</span></div>`
+        }</div>`
+      : "";
+
+    cards.push(`<div class="skill-tile-wrap${open ? " open" : ""}" data-group="${escapeHtml(key)}">
+      <button type="button" class="skill-tile${open ? " active" : ""}" data-group="${escapeHtml(key)}"
+              title="${escapeHtml(key)} · ${fmtInt(g.sp)} SP · ${fmtInt(g.skills || 0)} 项已训练">
+        <span class="skill-tile-icon">${escapeHtml(key.slice(0, 1))}</span>
+        <span class="skill-tile-name">${escapeHtml(key)}</span>
+        <span class="skill-tile-count">${fmtInt(g.skills || 0)}</span>
+        <span class="skill-tile-caret">▶</span>
+      </button>
+      ${bodyHtml}
+    </div>`);
+  }
+
+  host.innerHTML = cards.join("");
+  $("skillEmpty").hidden = cards.length > 0;
+}
+
+function skillRowHtml(s, queueMap) {
+  const trained = s.trained_level || 0;
+  const queued = queueMap.get(String(s.skill_id));
+  const levels = [1, 2, 3, 4, 5]
+    .map((n) => `<i class="${n <= trained ? "on" : ""}"></i>`)
     .join("");
+  let text = `Lv${s.active_level || 0}`;
+  let cls = "";
+  if (queued) {
+    text = `训练中 → ${queued.finished_level}${skillQueueLeft(queued.finish_date)}`;
+    cls = "queue";
+  } else if (trained <= 0) {
+    text = "未学习";
+    cls = "off";
+  } else if (trained >= 5) {
+    text = "✓ 已满级";
+    cls = "done";
+  }
+  const flag =
+    trained > 0 && trained !== s.active_level
+      ? `<span class="flag" title="已训练 ${trained} 级，当前只生效 ${s.active_level} 级">⚠</span>`
+      : "";
+  const sp = s.skillpoints ? ` · ${fmtInt(s.skillpoints)} SP` : "";
+  return `<div class="skill-row">
+    <span class="skill-name" title="${escapeHtml(s.name)}${sp}">${escapeHtml(s.name)}${flag}</span>
+    <span class="skill-levels" title="已训练 ${trained} / 5">${levels}</span>
+    <span class="skill-state ${cls}">${text}</span>
+  </div>`;
 }
 
 /** 队列里这一项的剩余时间，游戏里就写在技能名后面。 */
@@ -1813,15 +1848,12 @@ function skillQueueLeft(finishDate) {
   return ` · 剩余 ${fmtDuration(ms / 1000)}`;
 }
 
-/** 组筛选：下拉和网格两块互相同步，点已选中的组再点一次等于取消。 */
-function applySkillGroup(group) {
-  state.skillGroup = group || "";
-  const sel = $("skillGroupFilter");
-  if (sel) sel.value = state.skillGroup;
-  document.querySelectorAll("#skillGroups .skill-tile").forEach((el) => {
-    el.classList.toggle("active", el.dataset.group === state.skillGroup);
-  });
-  renderSkillRows();
+/** 卡片折叠：每张卡片独立开合，可以同时展开好几组。 */
+function toggleSkillGroup(group) {
+  if (!group) return;
+  if (state.skillOpen.has(group)) state.skillOpen.delete(group);
+  else state.skillOpen.add(group);
+  renderSkillCards();
 }
 
 /** 「3 天 4 小时」这种时长，比秒数好读。 */
@@ -2777,18 +2809,20 @@ function bind() {
     showSkillQueue().catch((err) => pushLog("error", String(err.message || err)))
   );
 
-  // 技能：网格 / 下拉 / 搜索三处互相同步（网格是 innerHTML 重建的，用事件委托）
-  on("skillGroupFilter", "change", (e) => applySkillGroup(e.target.value));
+  // 技能：默认只看组卡片，点卡片展开/收起该组技能（网格是 innerHTML 重建的，用事件委托）
   on("skillGroups", "click", (e) => {
     const tile = e.target && e.target.closest ? e.target.closest(".skill-tile") : null;
     if (!tile) return;
-    const group = tile.dataset.group || "";
-    // 再点一次已选中的组 = 取消筛选
-    applySkillGroup(state.skillGroup === group ? "" : group);
+    toggleSkillGroup(tile.dataset.group || "");
   });
   on("skillSearch", "input", (e) => {
     state.skillQuery = e.target.value;
-    renderSkillRows();
+    renderSkillCards();
+  });
+  on("btnSkillShowAll", "click", () => {
+    state.skillShowAll = !state.skillShowAll;
+    // 切换的是服务端过滤条件（only_trained），得重新拉一次
+    loadSkills().catch((err) => pushLog("error", String(err.message || err)));
   });
 
   on("btnContractValuate", "click", async (e) => {
