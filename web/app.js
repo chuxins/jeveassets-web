@@ -1695,12 +1695,12 @@ async function loadComparison() {
   });
 }
 
-// ---------- 技能 ----------
+// ---------- 技能（布局参考游戏内技能目录：组网格 + 技能行 + 右侧状态） ----------
 async function loadSkills() {
   const panel = $("skillPanel");
   // 跟随全局角色选择（顶部下拉 / 点角色卡），不再维护独立的下拉：
   // 两处各管各的会让人以为「点了卡片没反应」
-  const params = new URLSearchParams({ page_size: "300" });
+  const params = new URLSearchParams({ page_size: "500" });
   if (state.characterId) params.set("character_id", state.characterId);
 
   let body;
@@ -1714,50 +1714,114 @@ async function loadSkills() {
 
   const sum = body.summary || {};
   const groups = sum.by_group || [];
-  $("skillSummary").innerHTML = `
-    <div class="ws-item"><span>已训练</span><strong>${fmtInt(sum.skill_count || 0)} 项</strong></div>
-    <div class="ws-item">
-      <span>总技能点${sum.updated_at ? ` · ${fmtAgo(sum.updated_at)}更新` : ""}</span>
-      <strong>${fmtInt(sum.total_sp || 0)}</strong>
-    </div>
-    ${
-      sum.queue_seconds
-        ? `<div class="ws-item"><span>队列剩余</span><strong>${fmtDuration(sum.queue_seconds)}</strong></div>`
-        : `<div class="ws-item"><span>队列</span><strong class="muted">空</strong></div>`
-    }
-  `;
+  state.skillGroups = groups;
+  state.skillQueue = sum.queue || [];
+  state.skillRows = body.data || [];
 
-  $("skillScope").textContent = state.characterId
-    ? `当前角色：${(state.me?.characters || []).find((c) => String(c.id) === String(state.characterId))?.name || ""}`
-    : "全部角色合计";
+  // 顶部：大标题 + 总技能点，和游戏里一样
+  $("skillTotalSp").textContent = fmtInt(sum.total_sp || 0);
+  const who = state.characterId
+    ? (state.me?.characters || []).find((c) => String(c.id) === String(state.characterId))?.name || ""
+    : "";
+  $("skillScope").textContent = [
+    who ? `当前角色：${who}` : "全部角色合计",
+    `${fmtInt(sum.skill_count || 0)} 项已训练`,
+    sum.updated_at ? `${fmtAgo(sum.updated_at)}更新` : "",
+    sum.queue_seconds ? `队列剩余 ${fmtDuration(sum.queue_seconds)}` : "训练队列为空",
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
+  // 组下拉：重建时保留当前选中，避免刷新后跳回「全部技能」
+  const sel = $("skillGroupFilter");
+  const current = state.skillGroup || "";
+  sel.innerHTML =
+    `<option value="">全部技能</option>` +
+    groups
+      .map((g) => `<option value="${escapeHtml(g.group)}">${escapeHtml(g.group)}（${fmtInt(g.skills || 0)}）</option>`)
+      .join("");
+  sel.value = current;
+
+  // 组网格：一组一块，左边图标、右边已训练数量（游戏里就是这个形状）
   $("skillGroups").innerHTML = groups
-    .slice(0, 10)
     .map((g) => {
-      const pct = sum.total_sp ? (g.sp / sum.total_sp) * 100 : 0;
-      return `<div class="skill-group" title="${escapeHtml(g.group)}：${fmtInt(g.sp)} SP">
-        <span>${escapeHtml(truncate(g.group, 14))}</span>
-        <b>${fmtInt(g.sp)}</b>
-        <i><em style="width:${Math.max(2, pct)}%"></em></i>
-      </div>`;
+      const on = g.group === current;
+      return `<button type="button" class="skill-tile${on ? " active" : ""}" data-group="${escapeHtml(g.group)}"
+                      title="${escapeHtml(g.group)} · ${fmtInt(g.sp)} SP">
+        <span class="skill-tile-icon">${escapeHtml(String(g.group || "?").slice(0, 1))}</span>
+        <span class="skill-tile-name">${escapeHtml(g.group)}</span>
+        <span class="skill-tile-count">${fmtInt(g.skills || 0)}</span>
+      </button>`;
     })
     .join("");
 
-  const rows = body.data || [];
-  const tbody = $("skillBody");
-  tbody.innerHTML = "";
-  $("skillEmpty").hidden = rows.length > 0;
-  for (const s of rows) {
-    const tr = document.createElement("tr");
-    // 实际等级低于已训练等级 = 技能被剥离/没吃，标出来
-    const gap = s.trained_level !== s.active_level;
-    tr.innerHTML = `
-      <td>${escapeHtml(s.name)}</td>
-      <td class="muted">${escapeHtml(s.group)}</td>
-      <td class="num">${s.active_level}${gap ? ` <span class="cc-warn" title="已训练 ${s.trained_level}">⚠</span>` : ""}</td>
-      <td class="num">${fmtInt(s.skillpoints)}</td>`;
-    tbody.appendChild(tr);
+  renderSkillRows();
+}
+
+function renderSkillRows() {
+  const rows = state.skillRows || [];
+  const queueMap = new Map((state.skillQueue || []).map((q) => [String(q.skill_id), q]));
+  const group = state.skillGroup || "";
+  const query = (state.skillQuery || "").trim().toLowerCase();
+  const list = rows.filter(
+    (s) =>
+      (!group || s.group === group) &&
+      (!query || String(s.name || "").toLowerCase().includes(query))
+  );
+
+  $("skillEmpty").hidden = list.length > 0;
+  const host = $("skillList");
+  if (!list.length) {
+    host.innerHTML = "";
+    return;
   }
+
+  host.innerHTML = list
+    .map((s) => {
+      const queued = queueMap.get(String(s.skill_id));
+      const levels = [1, 2, 3, 4, 5]
+        .map((n) => `<i class="${n <= (s.trained_level || 0) ? "on" : ""}"></i>`)
+        .join("");
+      let stateText = `Lv${s.active_level || 0}`;
+      let stateCls = "";
+      if (queued) {
+        stateText = `训练中 → ${queued.finished_level}${skillQueueLeft(queued.finish_date)}`;
+        stateCls = "queue";
+      } else if ((s.trained_level || 0) >= 5) {
+        stateText = "✓ 已满级";
+        stateCls = "done";
+      }
+      const flag =
+        s.trained_level !== s.active_level
+          ? `<span class="flag" title="已训练 ${s.trained_level} 级，当前只生效 ${s.active_level} 级">⚠</span>`
+          : "";
+      return `<div class="skill-row">
+        <span class="skill-name" title="${escapeHtml(s.name)}">${escapeHtml(s.name)}${flag}</span>
+        <span class="skill-levels" title="已训练 ${s.trained_level} / 5">${levels}</span>
+        <span class="skill-sp-cell">${fmtInt(s.skillpoints)}</span>
+        <span class="skill-state ${stateCls}">${stateText}</span>
+      </div>`;
+    })
+    .join("");
+}
+
+/** 队列里这一项的剩余时间，游戏里就写在技能名后面。 */
+function skillQueueLeft(finishDate) {
+  if (!finishDate) return "";
+  const ms = new Date(finishDate).getTime() - Date.now();
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  return ` · 剩余 ${fmtDuration(ms / 1000)}`;
+}
+
+/** 组筛选：下拉和网格两块互相同步，点已选中的组再点一次等于取消。 */
+function applySkillGroup(group) {
+  state.skillGroup = group || "";
+  const sel = $("skillGroupFilter");
+  if (sel) sel.value = state.skillGroup;
+  document.querySelectorAll("#skillGroups .skill-tile").forEach((el) => {
+    el.classList.toggle("active", el.dataset.group === state.skillGroup);
+  });
+  renderSkillRows();
 }
 
 /** 「3 天 4 小时」这种时长，比秒数好读。 */
@@ -2712,6 +2776,20 @@ function bind() {
   on("btnSkillQueue", "click", () =>
     showSkillQueue().catch((err) => pushLog("error", String(err.message || err)))
   );
+
+  // 技能：网格 / 下拉 / 搜索三处互相同步（网格是 innerHTML 重建的，用事件委托）
+  on("skillGroupFilter", "change", (e) => applySkillGroup(e.target.value));
+  on("skillGroups", "click", (e) => {
+    const tile = e.target && e.target.closest ? e.target.closest(".skill-tile") : null;
+    if (!tile) return;
+    const group = tile.dataset.group || "";
+    // 再点一次已选中的组 = 取消筛选
+    applySkillGroup(state.skillGroup === group ? "" : group);
+  });
+  on("skillSearch", "input", (e) => {
+    state.skillQuery = e.target.value;
+    renderSkillRows();
+  });
 
   on("btnContractValuate", "click", async (e) => {
     const btn = e.currentTarget;

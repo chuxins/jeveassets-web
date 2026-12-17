@@ -153,29 +153,29 @@
       </div>
     </section>
 
-    <!-- 技能 -->
-    <section class="trend" id="skillPanel" hidden>
-      <div class="trend-head">
-        <h3>技能</h3>
-        <span class="hint small" id="skillScope"></span>
-        <button id="btnSkillQueue" class="btn ghost small" title="训练队列">队列</button>
-      </div>
-      <div class="contract-summary" id="skillSummary"></div>
-      <div class="skill-groups" id="skillGroups"></div>
-      <div class="contract-list">
-        <table class="journal-table">
-          <thead>
-            <tr>
-              <th>技能</th><th>分组</th>
-              <th class="num">等级</th><th class="num">技能点</th>
-            </tr>
-          </thead>
-          <tbody id="skillBody"></tbody>
-        </table>
-        <div class="journal-empty" id="skillEmpty" hidden>
-          还没有技能数据。技能需要 <code>esi-skills.read_skills.v1</code> 权限，
-          老角色要重新「＋ 添加角色」授权一次。
+    <!-- 技能：布局参考游戏内技能目录（组网格 + 技能行 + 右侧状态） -->
+    <section class="trend skill-panel" id="skillPanel" hidden>
+      <div class="skill-top">
+        <div class="skill-title">
+          <h3>技能</h3>
+          <p class="skill-sp"><b id="skillTotalSp">0</b> 总技能点</p>
+          <span class="hint small" id="skillScope"></span>
         </div>
+        <div class="skill-tools">
+          <select id="skillGroupFilter" class="control" title="按技能组筛选">
+            <option value="">全部技能</option>
+          </select>
+          <input id="skillSearch" class="control" type="search" placeholder="搜索技能" autocomplete="off" />
+          <button id="btnSkillQueue" class="btn ghost small" title="训练队列">训练队列</button>
+        </div>
+      </div>
+
+      <div class="skill-groups" id="skillGroups"></div>
+
+      <div class="skill-list" id="skillList"></div>
+      <div class="journal-empty" id="skillEmpty" hidden>
+        还没有技能数据。技能需要 <code>esi-skills.read_skills.v1</code> 权限，
+        老角色要重新「＋ 添加角色」授权一次。
       </div>
     </section>
 
