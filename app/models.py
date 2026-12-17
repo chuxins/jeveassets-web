@@ -55,6 +55,10 @@ class Character(Base):
     access_token: Mapped[str | None] = mapped_column(Text, nullable=True)  # AES-GCM 密文
     token_expires: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     invalid: Mapped[bool] = mapped_column(Boolean, default=False)
+    # 未分配技能点（技能提取器提取出来还没分配的那部分）。
+    # 游戏内「总技能点」= 各技能点数之和 + unallocated_sp，只加前者会少一截
+    # （实测 chuxins1：30,205,256 + 3,311,373 = 33,523,887）。
+    unallocated_sp: Mapped[int] = mapped_column(Integer, default=0)
     # 这个角色是在哪台设备上授权的。为空 = 设备隔离上线之前加的，等下一次登录认领。
     # 抓取不看这个字段（所有角色都要保持数据新鲜），只有「能不能看见」看它。
     device_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)

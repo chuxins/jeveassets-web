@@ -51,7 +51,14 @@ class SkillsGetter(BaseGetter):
     def convert(self, payload: Any, character: Character) -> list[dict[str, Any]]:
         if not isinstance(payload, dict):
             return []
-        # 顶层有个 total_sp，但技能点可以从每项求和，不单独存
+        # 顶层 total_sp 能从每项求和算出来，但 unallocated_sp（技能提取器提取后
+        # 还没分配的点）不在 skills 数组里。游戏内「总技能点」= 两者相加，
+        # 少算这一块就会比游戏内永远低一截（chuxins1 差 331 万）。
+        try:
+            character.unallocated_sp = int(payload.get("unallocated_sp") or 0)
+        except (TypeError, ValueError):
+            character.unallocated_sp = 0
+
         rows: list[dict[str, Any]] = []
         for item in payload.get("skills") or []:
             if not isinstance(item, dict) or "skill_id" not in item:
@@ -179,6 +186,7 @@ def skills_summary(db: Session, character_ids: list[int]) -> dict[str, Any]:
             "queue": [],
             "queue_seconds": 0,
             "queue_finish": None,
+            "unallocated_sp": 0,
         }
 
     total_sp = int(
@@ -212,11 +220,22 @@ def skills_summary(db: Session, character_ids: list[int]) -> dict[str, Any]:
         .group_by(ItemType.group_id, ItemType.group_name_zh, ItemType.group_name)
         .order_by(func.coalesce(func.sum(CharacterSkill.skillpoints), 0).desc())
     ).all()
+    # SDE 里每个组一共有多少技能：游戏内技能目录的「91」就是这个数，
+    # `skills` 只是角色练过的数量，两个一起给前端（卡片显示 38 / 91）
+    sde_totals = {
+        int(gid): int(total)
+        for gid, total in db.execute(
+            select(ItemType.group_id, func.count())
+            .where(ItemType.category_name == "Skill", ItemType.group_id.is_not(None))
+            .group_by(ItemType.group_id)
+        )
+    }
     by_group = [
         {
             "group_id": gid,
             "group": gname or "未知分组",
             "skills": int(skills),
+            "total": sde_totals.get(int(gid) if gid is not None else -1, int(skills)),
             "sp": int(sp),
         }
         for gid, gname, skills, sp in group_rows
@@ -252,8 +271,18 @@ def skills_summary(db: Session, character_ids: list[int]) -> dict[str, Any]:
             CharacterSkill.character_id.in_(character_ids)
         )
     )
+    # 未分配技能点：游戏内「总技能点」把这块也算进去
+    unallocated = int(
+        db.scalar(
+            select(func.coalesce(func.sum(Character.unallocated_sp), 0)).where(
+                Character.id.in_(character_ids)
+            )
+        )
+        or 0
+    )
     return {
         "total_sp": total_sp,
+        "unallocated_sp": unallocated,
         "updated_at": newest.isoformat(timespec="seconds") if newest else None,
         "skill_count": skill_count,
         "by_group": by_group,

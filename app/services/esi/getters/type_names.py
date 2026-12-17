@@ -48,7 +48,13 @@ def missing_meta_types(db: Session, limit: int = 20000) -> list[int]:
     stmt = (
         select(ItemType.type_id)
         .where(
-            ItemType.type_id.in_(select(used.c.type_id)),
+            # 资产/技能里用到的 + 全部技能书（技能目录要按 SDE 全量展示，
+            # 590 个技能的中文组名和 group_id 都得先补齐，否则「飞船操控学」
+            # 只有练过的那几十个能归到组里，剩下的全掉进 None 组）
+            or_(
+                ItemType.type_id.in_(select(used.c.type_id)),
+                ItemType.category_name == "Skill",
+            ),
             or_(ItemType.name_zh.is_(None), ItemType.group_id.is_(None)),
         )
         .order_by(ItemType.type_id)

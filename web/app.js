@@ -35,6 +35,8 @@ const state = {
   skillRows: [],
   skillQueue: [],
   skillUnabsorbed: [],
+  skillGroupRows: null,   // { group, rows } 当前组的完整目录缓存
+  skillGroupSeq: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -1757,7 +1759,9 @@ async function loadSkills() {
   state.skillUnabsorbed = sum.unabsorbed || [];
 
   // 顶部：大标题 + 总技能点，和游戏里一样
-  $("skillTotalSp").textContent = fmtInt(sum.total_sp || 0);
+  // 游戏内的「总技能点」= 各技能点数和 + 未分配技能点（技能提取器提取出来的那块）
+  const totalSp = (sum.total_sp || 0) + (sum.unallocated_sp || 0);
+  $("skillTotalSp").textContent = fmtInt(totalSp);
   const who = state.characterId
     ? (state.me?.characters || []).find((c) => String(c.id) === String(state.characterId))?.name || ""
     : "";
@@ -1765,6 +1769,7 @@ async function loadSkills() {
     who ? `当前角色：${who}` : "全部角色合计",
     `${fmtInt(sum.skill_count || 0)} 项已训练`,
     sum.updated_at ? `${fmtAgo(sum.updated_at)}更新` : "",
+    sum.unallocated_sp ? `含未分配 ${fmtInt(sum.unallocated_sp)}` : "",
     sum.queue_seconds ? `队列剩余 ${fmtDuration(sum.queue_seconds)}` : "训练队列为空",
   ]
     .filter(Boolean)
@@ -1849,13 +1854,50 @@ function renderSkillCards() {
               title="${escapeHtml(key)} · ${fmtInt(g.sp)} SP · ${fmtInt(g.skills || 0)} 项已训练">
       <span class="skill-tile-icon">${escapeHtml(key.slice(0, 1))}</span>
       <span class="skill-tile-name">${escapeHtml(key)}</span>
-      <span class="skill-tile-count">${fmtInt(g.skills || 0)}</span>
+      <span class="skill-tile-count">${fmtInt(g.skills || 0)}${g.total && g.total > g.skills ? ` / ${fmtInt(g.total)}` : ""}</span>
       <span class="skill-tile-caret">${on ? "▼" : "▶"}</span>
     </button>`);
   }
 
   host.innerHTML = cards.join("");
   $("skillEmpty").hidden = cards.length > 0;
+}
+
+/** 当前选中组的完整目录（SDE 全量 + 角色训练状态 + 背包未吸收书）。 */
+async function loadSkillGroupDetail(group) {
+  const seq = ++state.skillGroupSeq;
+  const params = new URLSearchParams({ group, only_trained: "false" });
+  if (state.characterId) params.set("character_id", state.characterId);
+  try {
+    const { rows } = await fetchAllSkillRows(params);
+    if (seq !== state.skillGroupSeq) return; // 期间又点了别的组，丢弃这次结果
+    state.skillGroupRows = { group, rows };
+  } catch (_) {
+    if (seq !== state.skillGroupSeq) return;
+    state.skillGroupRows = { group, rows: [] };
+  }
+  renderSkillDetail();
+}
+
+/** 该组里还躺在背包、没吸收的技能书（和「已吸收未训练」不是一回事）。 */
+function unabsorbedBooksForGroup(group) {
+  const known = new Set((state.skillRows || []).map((r) => String(r.skill_id)));
+  const out = [];
+  for (const book of state.skillUnabsorbed || []) {
+    if (book.group !== group) continue;
+    if (known.has(String(book.type_id))) continue;
+    out.push({
+      skill_id: book.type_id,
+      name: book.name,
+      group: book.group,
+      trained_level: 0,
+      active_level: 0,
+      skillpoints: 0,
+      absorbed: false,
+      quantity: book.quantity,
+    });
+  }
+  return out;
 }
 
 /** 选中的组在卡片网格下面单独展开，卡片本身不变形。 */
@@ -1869,23 +1911,29 @@ function renderSkillDetail() {
     return;
   }
 
+  const cache = state.skillGroupRows;
+  const loaded = cache && cache.group === key ? cache.rows : null;
   const queueMap = new Map((state.skillQueue || []).map((q) => [String(q.skill_id), q]));
   const query = (state.skillQuery || "").trim().toLowerCase();
-  const all = skillRowsByGroup().get(key) || [];
+
+  const all = loaded ? [...loaded, ...unabsorbedBooksForGroup(key)] : [];
   const shown = query ? all.filter((s) => skillMatches(s, query)) : all;
+  const countText = loaded
+    ? `${fmtInt(shown.length)} 项${shown.length !== all.length ? ` / 共 ${fmtInt(all.length)} 项` : ""}`
+    : "加载中…";
 
   host.hidden = false;
   host.innerHTML = `<div class="skill-detail-head">
       <b>${escapeHtml(key)}</b>
-      <span class="hint small">${fmtInt(shown.length)} 项${
-        shown.length !== all.length ? ` / 共 ${fmtInt(all.length)} 项` : ""
-      }</span>
+      <span class="hint small">${countText}</span>
       <button class="btn ghost tiny" type="button" data-close="1">收起</button>
     </div>
     ${
-      shown.length
-        ? shown.map((s) => skillRowHtml(s, queueMap)).join("")
-        : `<div class="skill-row"><span class="skill-name muted">这一组没有匹配的技能</span></div>`
+      loaded
+        ? shown.length
+          ? shown.map((s) => skillRowHtml(s, queueMap)).join("")
+          : `<div class="skill-row"><span class="skill-name muted">这一组没有匹配的技能</span></div>`
+        : `<div class="skill-row"><span class="skill-name muted">正在加载该组技能…</span></div>`
     }`;
 }
 
@@ -1893,8 +1941,10 @@ function renderSkillDetail() {
 function selectSkillGroup(group) {
   const next = group || "";
   state.skillGroup = state.skillGroup === next ? "" : next;
+  state.skillGroupRows = null;
   renderSkillCards();
   renderSkillDetail();
+  if (state.skillGroup) loadSkillGroupDetail(state.skillGroup);
 }
 
 function skillRowHtml(s, queueMap) {

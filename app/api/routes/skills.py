@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import current_user, resolve_character_scope
@@ -77,6 +77,75 @@ def unabsorbed_skill_books(db: Session, character_ids: list[int]) -> list[dict[s
     return out
 
 
+def group_catalog(db: Session, ids: list[int], group: str) -> list[dict[str, Any]]:
+    """某一技能组的**完整目录**（SDE 里该组的全部技能），叠加角色训练状态。
+
+    为什么不能只查 character_skills：那里只有「练过的」技能，而游戏内技能目录
+    是按 SDE 全量列的（例如「飞船操控学」一共 91 个技能，角色可能只练了 38 个）。
+    组卡片和组详情都要按全量显示，否则用户会觉得列表缺了一大半。
+    """
+    # 先把这个中文组名映射到 group_id：SDE 里同一个组的中文名/英文名可能并存，
+    # 只按名字过滤会漏掉没补中文名的那一半（飞船操控学 SDE 104 个，名字过滤只命中 38 个）
+    gids = {
+        int(gid)
+        for (gid,) in db.execute(
+            select(ItemType.group_id).where(
+                ItemType.category_name == "Skill",
+                or_(
+                    ItemType.group_name_zh == group,
+                    ItemType.group_name == group,
+                ),
+            )
+        )
+        if gid is not None
+    }
+    if not gids:
+        return []
+
+    sde_rows = db.execute(
+        select(
+            ItemType.type_id,
+            ItemType.name,
+            ItemType.name_zh,
+            ItemType.group_id,
+            ItemType.group_name,
+            ItemType.group_name_zh,
+        ).where(
+            ItemType.category_name == "Skill",
+            ItemType.group_id.in_(gids),
+        )
+    ).all()
+
+    # 多角色时同一技能可能被多个号练过：只保留等级最高的那条用于展示
+    trained: dict[int, CharacterSkill] = {}
+    for cs in db.scalars(select(CharacterSkill).where(CharacterSkill.character_id.in_(ids))):
+        prev = trained.get(cs.skill_id)
+        if prev is None or cs.trained_level > prev.trained_level:
+            trained[cs.skill_id] = cs
+
+    out: list[dict[str, Any]] = []
+    for type_id, name, name_zh, group_id, group_name, group_name_zh in sde_rows:
+        zh_group = group_name_zh or group_name or "未知分组"
+        cs = trained.get(int(type_id))
+        out.append(
+            {
+                "character_id": cs.character_id if cs else 0,
+                "character": "",
+                "skill_id": int(type_id),
+                "name": name_zh or name or f"技能 #{type_id}",
+                "group": zh_group,
+                "group_id": group_id,
+                "active_level": cs.active_level if cs else 0,
+                "trained_level": cs.trained_level if cs else 0,
+                "skillpoints": cs.skillpoints if cs else 0,
+                "in_catalog": True,
+            }
+        )
+    # 练过的排前面：先按等级、再按技能点、最后按名字
+    out.sort(key=lambda r: (-r["trained_level"], -r["skillpoints"], r["name"]))
+    return out
+
+
 @router.get("/skills")
 def list_skills(
     character_id: int | None = None,
@@ -104,53 +173,56 @@ def list_skills(
             "summary": skills_summary(db, []),
         }
 
-    stmt = (
-        select(
-            CharacterSkill,
-            ItemType.type_id,
-            ItemType.name,
-            ItemType.name_zh,
-            ItemType.group_id,
-            ItemType.group_name,
-            ItemType.group_name_zh,
-        )
-        .select_from(CharacterSkill)
-        .join(ItemType, ItemType.type_id == CharacterSkill.skill_id, isouter=True)
-        .where(CharacterSkill.character_id.in_(ids))
-    )
-    rows = list(db.execute(stmt))
-
     char_map = {c.id: c.name for c in characters}
-    data = []
-    for (
-        skill,
-        _type_id,
-        name,
-        name_zh,
-        group_id,
-        group_name,
-        group_name_zh,
-    ) in rows:
-        zh_group = group_name_zh or group_name or "未知分组"
-        if group and zh_group != group:
-            continue
-        if only_trained and skill.trained_level <= 0:
-            continue
-        data.append(
-            {
-                "character_id": skill.character_id,
-                "character": char_map.get(skill.character_id, ""),
-                "skill_id": skill.skill_id,
-                "name": name_zh or name or f"技能 #{skill.skill_id}",
-                "group": zh_group,
-                "group_id": group_id,
-                "active_level": skill.active_level,
-                "trained_level": skill.trained_level,
-                "skillpoints": skill.skillpoints,
-            }
+    if group and not only_trained:
+        # 组内完整目录（含从来没练过的），供点开卡片时展示
+        data = group_catalog(db, ids, group)
+    else:
+        stmt = (
+            select(
+                CharacterSkill,
+                ItemType.type_id,
+                ItemType.name,
+                ItemType.name_zh,
+                ItemType.group_id,
+                ItemType.group_name,
+                ItemType.group_name_zh,
+            )
+            .select_from(CharacterSkill)
+            .join(ItemType, ItemType.type_id == CharacterSkill.skill_id, isouter=True)
+            .where(CharacterSkill.character_id.in_(ids))
         )
+        rows = list(db.execute(stmt))
 
-    data.sort(key=lambda x: (-x["skillpoints"], x["name"]))
+        data = []
+        for (
+            skill,
+            _type_id,
+            name,
+            name_zh,
+            group_id,
+            group_name,
+            group_name_zh,
+        ) in rows:
+            zh_group = group_name_zh or group_name or "未知分组"
+            if group and zh_group != group:
+                continue
+            if only_trained and skill.trained_level <= 0:
+                continue
+            data.append(
+                {
+                    "character_id": skill.character_id,
+                    "character": char_map.get(skill.character_id, ""),
+                    "skill_id": skill.skill_id,
+                    "name": name_zh or name or f"技能 #{skill.skill_id}",
+                    "group": zh_group,
+                    "group_id": group_id,
+                    "active_level": skill.active_level,
+                    "trained_level": skill.trained_level,
+                    "skillpoints": skill.skillpoints,
+                }
+            )
+        data.sort(key=lambda x: (-x["skillpoints"], x["name"]))
     total = len(data)
     page_rows = data[(page - 1) * page_size : page * page_size]
 
