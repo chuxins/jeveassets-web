@@ -27,7 +27,7 @@ const state = {
   charRows: [],
   contractFilter: "active",
   loading: false,
-  // 技能面板：当前选中的组（同一时刻只有一个）、是否连未学习技能一起列、搜索词
+  // 技能面板：当前选中的组（同一时刻只有一个）、是否连未吸收技能一起列、搜索词
   skillGroup: "",
   skillShowAll: false,
   skillQuery: "",
@@ -1708,7 +1708,7 @@ async function loadSkills() {
   // 跟随全局角色选择（顶部下拉 / 点角色卡），两处各管各的会让人以为「点了卡片没反应」
   const params = new URLSearchParams({ page_size: "500" });
   if (state.characterId) params.set("character_id", state.characterId);
-  // 默认只拉训练过的；点「显示未学习技能」才把 0 级的也拉回来
+  // 默认只拉训练过的；点「显示未吸收技能」才把 0 级的也拉回来
   params.set("only_trained", state.skillShowAll ? "false" : "true");
 
   let body;
@@ -1768,7 +1768,7 @@ function renderSkillCards() {
   const host = $("skillGroups");
   const groups = state.skillGroups || [];
   const byGroup = skillRowsByGroup();
-  // 「显示未学习技能」时，可能出现整组都没学过的技能：by_group 里没有这个组，
+  // 「显示未吸收技能」时，可能出现整组都没学过的技能：by_group 里没有这个组，
   // 但 data 里有它的技能。补出卡片，否则那些技能根本看不到。
   const known = new Set(groups.map((g) => g.group || "未分组"));
   const extras = [...byGroup.keys()]
