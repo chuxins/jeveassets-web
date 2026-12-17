@@ -861,10 +861,18 @@ async function refresh() {
       loadCharacterCards(),
       loadContracts(),
       loadComparison(),
-      loadSkills(),
     ]);
     const failed = results.find((r) => r.status === "rejected");
     if (failed) throw failed.reason;
+    // 技能面板是全量数据（多角色 900+ 条，两页请求），挪到首屏渲染完之后再拉，
+    // 别让它拖慢资产表格的首屏；切到技能面板时通常已经加载好了
+    const loadSkillsLater = () =>
+      loadSkills().catch((err) => pushLog("error", String(err.message || err)));
+    if (typeof requestIdleCallback === "function") {
+      requestIdleCallback(loadSkillsLater, { timeout: 2000 });
+    } else {
+      setTimeout(loadSkillsLater, 300);
+    }
     syncUrl();
   } catch (err) {
     if (err.staleRefresh) return;
