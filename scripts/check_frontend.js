@@ -12,7 +12,17 @@ const vm = require("vm");
 
 const root = path.resolve(__dirname, "..");
 const html = fs.readFileSync(path.join(root, "web/index.html"), "utf8");
-const js = fs.readFileSync(path.join(root, "web/app.js"), "utf8");
+// app.js 已拆成 ES module：按依赖顺序拼接（剥掉 import/export）后整体执行，
+// 这样自检跑的还是生产浏览器加载的同一份逻辑，只是省掉了模块解析
+const MODULE_FILES = ["state.js", "utils.js", "api.js", "skills.js", "app.js"];
+let js = "";
+for (const name of MODULE_FILES) {
+  let src = fs.readFileSync(path.join(root, "web", name), "utf8");
+  src = src.replace(/^import\s+\{[\s\S]*?\}\s+from\s+["'][^"']+["'];?\s*$/gm, "");
+  src = src.replace(/^import\s+[^;]*from\s+["'][^"']+["'];?\s*$/gm, "");
+  src = src.replace(/^export\s+(?=(?:async\s+)?function|const|let|class)/gm, "");
+  js += src + "\n";
+}
 
 // ---- 1. 从 HTML 里收集真实存在的 id（顺带记下哪些初始是 hidden）----
 const ids = new Set();

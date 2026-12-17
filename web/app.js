@@ -1,114 +1,16 @@
+import { currentQuery, queryParams, state } from "./state.js";
+import { $, NUM_KEYS, escapeHtml, fmtAgo, fmtDuration, fmtInt, fmtNum, fmtSec, pushLog, showModal, truncate } from "./utils.js";
+import { api, refreshSignature } from "./api.js";
+import {
+  loadSkills,
+  renderSkillCards,
+  renderSkillDetail,
+  selectSkillGroup,
+  showSkillQueue,
+  syncSkillShowAllButton,
+} from "./skills.js";
 // EVE资产管理器前端：零构建 ES Module SPA。
 // 表头/筛选项/汇总维度全部由服务端元数据驱动（/api/schema/columns/assets 等）。
-
-const state = {
-  me: null,
-  columns: [],
-  visibleColumns: [],
-  settings: {},
-  facets: { categories: [], groups: [], techs: [], locations: [], owners: [] },
-  characterId: "",
-  q: "",
-  category: "",
-  tech: [], // 装备档次：Faction / Deadspace / Officer / Tech II ...
-  collapse: true, // 折叠舰船/容器里的子项
-  locationId: "",
-  mode: "sell_avg",
-  sort: "value",
-  order: "desc",
-  page: 1,
-  pageSize: 50,
-  total: 0,
-  summaryDim: "category",
-  trendDays: 30,
-  trend: null,
-  walletDays: 30,
-  health: {},
-  charRows: [],
-  contractFilter: "active",
-  loading: false,
-  // 技能面板：当前选中的组（同一时刻只有一个）、是否连未吸收技能一起列、搜索词
-  skillGroup: "",
-  skillShowAll: false,
-  skillQuery: "",
-  skillGroups: [],
-  skillRows: [],
-  skillQueue: [],
-  skillUnabsorbed: [],
-  skillGroupRows: null,   // { group, rows } 当前组的完整目录缓存
-  skillGroupSeq: 0,
-};
-
-const $ = (id) => document.getElementById(id);
-
-// ---------- 工具 ----------
-const NUM_KEYS = new Set(["quantity", "volume_total", "unit_price", "value", "security", "depth"]);
-
-function fmtNum(v) {
-  const n = Number(v || 0);
-  if (!Number.isFinite(n)) return "—";
-  if (Math.abs(n) >= 1e9) return (n / 1e9).toFixed(2) + "B";
-  if (Math.abs(n) >= 1e6) return (n / 1e6).toFixed(2) + "M";
-  if (Math.abs(n) >= 1e3) return (n / 1e3).toFixed(1) + "K";
-  return n.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
-}
-
-function fmtInt(v) {
-  return Number(v || 0).toLocaleString("zh-CN");
-}
-
-function fmtSec(v) {
-  if (v === null || v === undefined) return "";
-  const n = Number(v);
-  return n.toFixed(2);
-}
-
-async function api(path, options = {}) {
-  const scope = state.loading && (!options.method || options.method === "GET")
-    ? refreshSignature() : null;
-  const resp = await fetch(path, { credentials: "same-origin", ...options });
-  if (resp.status === 401) {
-    // 401 分两种：没登录，和「在别处登录被顶下线」。
-    // 后端把原因写在 detail 里，透出来用户才知道发生了什么。
-    let detail = "";
-    try {
-      const body = await resp.json();
-      detail = typeof body.detail === "string" ? body.detail : "";
-    } catch (_) {
-      /* 没 body 就按默认处理 */
-    }
-    showLogin(detail && detail !== "未登录或会话已失效" ? detail : "");
-    throw new Error(detail || "unauthorized");
-  }
-  if (!resp.ok) {
-    let detail = resp.statusText;
-    try {
-      const body = await resp.json();
-      if (Array.isArray(body.detail)) {
-        // FastAPI 校验错误：[{loc:["query","page"], msg:"..."}] → "page: 必须 ≥ 1"
-        detail = body.detail
-          .map((d) => `${(d.loc || []).slice(1).join(".") || "参数"}: ${d.msg || ""}`)
-          .join("；");
-      } else if (body.detail) {
-        detail = body.detail;
-      } else if (body?.error?.message) {
-        detail = body.error.message;
-      } else {
-        detail = JSON.stringify(body).slice(0, 200);
-      }
-    } catch (_) {
-      /* 非 JSON 响应，保留 statusText */
-    }
-    throw new Error(`${resp.status} ${detail}`);
-  }
-  const body = await resp.json();
-  if (scope !== null && scope !== refreshSignature()) {
-    const error = new Error("stale refresh");
-    error.staleRefresh = true;
-    throw error;
-  }
-  return body;
-}
 
 // ---------- 登录 ----------
 function showLogin(hint = "") {
@@ -908,23 +810,6 @@ async function loadSummary() {
   }
 }
 
-// ---------- 数据加载 ----------
-function queryParams(extra = {}) {
-  const params = new URLSearchParams();
-  if (state.characterId) params.set("character_id", state.characterId);
-  if (state.q) params.set("q", state.q);
-  if (state.category) params.set("category", state.category);
-  // tech 是多值：tech=Faction&tech=Deadspace
-  for (const t of state.tech || []) params.append("tech", t);
-  if (state.locationId) params.set("location_id", state.locationId);
-  if (!state.collapse) params.set("collapse", "false");
-  params.set("mode", state.mode);
-  params.set("sort", state.sort);
-  params.set("order", state.order);
-  for (const [k, v] of Object.entries(extra)) params.set(k, v);
-  return params;
-}
-
 async function loadAssets() {
   // 分页参数先钳制：HTML 里 select 空值 / URL 里缺参数都可能算出 0 或 NaN
   state.page = Math.max(1, Number(state.page) || 1);
@@ -954,11 +839,6 @@ async function loadAssets() {
   $("btnPrev").disabled = state.page <= 1;
   $("btnNext").disabled = state.page >= pages;
   $("btnExport").href = "/api/exports/assets.csv?" + queryParams().toString();
-}
-
-function refreshSignature() {
-  return JSON.stringify([currentQuery(), state.characterId, state.page, state.pageSize,
-    state.trendDays, state.walletDays, state.contractFilter]);
 }
 
 let refreshPending = false;
@@ -996,21 +876,6 @@ async function refresh() {
     state.loading = false;
     if (refreshPending) await refresh();
   }
-}
-
-/** 当前筛选条件快照（保存方案用，不含分页） */
-function currentQuery() {
-  return {
-    q: state.q,
-    category: state.category,
-    tech: state.tech,
-    locationId: state.locationId,
-    mode: state.mode,
-    sort: state.sort,
-    order: state.order,
-    collapse: state.collapse,
-    summaryDim: state.summaryDim,
-  };
 }
 
 /** 用方案覆盖当前状态 */
@@ -1309,115 +1174,6 @@ async function loadCharacterCards() {
   }
 }
 
-/**
- * 网页内弹窗（替代 window.prompt / confirm）。
- *
- * 返回 Promise<boolean>：确认 true，取消/关闭 false。
- * `validate(input)` 返回错误文本时禁用确认按钮，边输边校验。
- * `danger` 把确认按钮画成红色；危险操作点遮罩不关闭（必须显式选一个）。
- */
-function showModal({
-  title = "",
-  html = "",
-  input = null, // {placeholder, label}
-  confirmText = "确认",
-  cancelText = "取消",
-  danger = false,
-  wide = false, // 明细表这类宽内容用宽弹窗
-  validate = null,
-  collect = null, // 确认时调用，返回值作为 Promise 的结果
-  onOpen = null, // 弹窗渲染完、还没关闭时调用，用来绑内部按钮
-} = {}) {
-  return new Promise((resolve) => {
-    const host = $("modalHost");
-    const prevFocus = document.activeElement;
-
-    host.innerHTML = `
-      <div class="modal-mask"></div>
-      <div class="modal${wide ? " wide" : ""}" role="dialog" aria-modal="true">
-        <h3 class="modal-title">${escapeHtml(title)}</h3>
-        <div class="modal-body">${html}</div>
-        ${
-          input
-            ? `<label class="modal-field">
-                 <span>${escapeHtml(input.label || "")}</span>
-                 <input id="modalInput" type="text" autocomplete="off" spellcheck="false"
-                        placeholder="${escapeHtml(input.placeholder || "")}" />
-                 <em class="modal-error" id="modalError"></em>
-               </label>`
-            : ""
-        }
-        <div class="modal-actions">
-          ${cancelText ? `<button id="modalCancel" class="btn ghost">${escapeHtml(cancelText)}</button>` : ""}
-          <button id="modalOk" class="btn ${danger ? "danger" : "primary"}">${escapeHtml(confirmText)}</button>
-        </div>
-      </div>`;
-    host.hidden = false;
-    document.body.classList.add("modal-open");
-
-    const okBtn = $("modalOk");
-    const cancelBtn = $("modalCancel");
-    const field = $("modalInput");
-    const error = $("modalError");
-
-    const check = () => {
-      if (!validate) return true;
-      const msg = validate(field ? field.value : "");
-      if (error) error.textContent = msg || "";
-      okBtn.disabled = Boolean(msg);
-      return !msg;
-    };
-
-    const close = (value) => {
-      host.hidden = true;
-      host.innerHTML = "";
-      document.body.classList.remove("modal-open");
-      document.removeEventListener("keydown", onKey);
-      if (prevFocus && typeof prevFocus.focus === "function") prevFocus.focus();
-      resolve(value);
-    };
-
-    const confirm = () => {
-      // 输入框还有错就点不动；这里再兜一次，防 Enter 绕过
-      if (validate && !check()) return;
-      // collect 让调用方从弹窗里取多选/复选结果，而不是只拿 true/false
-      close(collect ? collect(host) : true);
-    };
-
-    const onKey = (e) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        close(false);
-      } else if (e.key === "Enter") {
-        e.preventDefault();
-        confirm();
-      }
-    };
-
-    okBtn.addEventListener("click", confirm);
-    if (cancelBtn) cancelBtn.addEventListener("click", () => close(false));
-    // 危险操作不给「点外面就关」的逃生口，避免误以为已经删了
-    host.querySelector(".modal-mask").addEventListener("click", () => {
-      if (!danger) close(false);
-    });
-    if (field) {
-      field.addEventListener("input", check);
-      field.focus();
-    } else {
-      okBtn.focus();
-    }
-    check();
-    document.addEventListener("keydown", onKey);
-    if (onOpen) {
-      try {
-        onOpen(host);
-      } catch (err) {
-        pushLog("error", String(err.message || err));
-      }
-    }
-  });
-}
-
 // ---------- 设备管理 ----------
 async function openDevices() {
   let body;
@@ -1504,20 +1260,6 @@ async function openDevices() {
     },
   });
   return closed;
-}
-
-/** 「3 分钟前」这种相对时间，比绝对时间戳好读。 */
-function fmtAgo(value) {
-  if (!value) return "未知";
-  const t = new Date(String(value).endsWith("Z") ? value : value + "Z").getTime();
-  if (Number.isNaN(t)) return String(value);
-  const diff = Math.max(0, Date.now() - t);
-  const min = Math.floor(diff / 60000);
-  if (min < 1) return "刚刚";
-  if (min < 60) return `${min} 分钟前`;
-  const hour = Math.floor(min / 60);
-  if (hour < 24) return `${hour} 小时前`;
-  return `${Math.floor(hour / 24)} 天前`;
 }
 
 /** 删除角色：网页内弹窗 + 输入角色名确认。 */
@@ -1702,339 +1444,6 @@ async function loadComparison() {
       }</td>
       <td class="num">${r.skill_points ? fmtInt(r.skill_points) : `<span class="muted">—</span>`}</td>`;
     tbody.appendChild(tr);
-  });
-}
-
-// ---------- 技能（组卡片只做选择器，选中的组在下面单独展开） ----------
-/**
- * 技能列表分页拉全。
- *
- * 后端 `/api/skills` 单页上限 500 条，而「全部角色」时一个账号轻松超过 900 条
- * （6 个号 × 150+）。以前只取第一页，组卡片按全量统计显示数量，点进去却没有
- * 对应的技能行——就是「列表不全」的来源。这里循环翻页直到拿满 total。
- */
-async function fetchAllSkillRows(baseParams) {
-  const rows = [];
-  let summary = null;
-  let page = 1;
-  while (page <= 20) {
-    const params = new URLSearchParams(baseParams);
-    params.set("page", String(page));
-    params.set("page_size", "500");
-    const body = await api("/api/skills?" + params.toString());
-    if (!summary) summary = body.summary || {};   // 统计/队列/未吸收都是全量的，取第一份即可
-    const chunk = body.data || [];
-    rows.push(...chunk);
-    const total = Number(body.meta?.total ?? rows.length);
-    if (!chunk.length || rows.length >= total) break;
-    page += 1;
-  }
-  return { rows, summary: summary || {} };
-}
-
-async function loadSkills() {
-  const panel = $("skillPanel");
-  // 跟随全局角色选择（顶部下拉 / 点角色卡），两处各管各的会让人以为「点了卡片没反应」
-  const params = new URLSearchParams();
-  if (state.characterId) params.set("character_id", state.characterId);
-  // 默认只拉训练过的；点「显示未吸收技能」才把 0 级的也拉回来
-  params.set("only_trained", state.skillShowAll ? "false" : "true");
-
-  let rows;
-  let sum;
-  try {
-    const fetched = await fetchAllSkillRows(params);
-    rows = fetched.rows;
-    sum = fetched.summary;
-  } catch (_) {
-    panel.hidden = true;
-    return;
-  }
-  panel.hidden = false;
-
-  state.skillGroups = sum.by_group || [];
-  state.skillRows = rows;
-  state.skillQueue = sum.queue || [];
-  // 背包里还没吸收的技能书（ESI 的 /skills/ 不会返回它们）
-  state.skillUnabsorbed = sum.unabsorbed || [];
-
-  // 顶部：大标题 + 总技能点，和游戏里一样
-  // 游戏内的「总技能点」= 各技能点数和 + 未分配技能点（技能提取器提取出来的那块）
-  const totalSp = (sum.total_sp || 0) + (sum.unallocated_sp || 0);
-  $("skillTotalSp").textContent = fmtInt(totalSp);
-  const who = state.characterId
-    ? (state.me?.characters || []).find((c) => String(c.id) === String(state.characterId))?.name || ""
-    : "";
-  $("skillScope").textContent = [
-    who ? `当前角色：${who}` : "全部角色合计",
-    `${fmtInt(sum.skill_count || 0)} 项已训练`,
-    sum.updated_at ? `${fmtAgo(sum.updated_at)}更新` : "",
-    sum.unallocated_sp ? `含未分配 ${fmtInt(sum.unallocated_sp)}` : "",
-    sum.queue_seconds ? `队列剩余 ${fmtDuration(sum.queue_seconds)}` : "训练队列为空",
-  ]
-    .filter(Boolean)
-    .join(" · ");
-
-  syncSkillShowAllButton();
-
-  renderSkillCards();
-  renderSkillDetail();
-}
-
-/** 已训练技能 + （开关打开时）背包里还没吸收的技能书。 */
-/** 背包里的技能书 → 技能行（未吸收），两处合并逻辑共用一种形状。 */
-function bookToRow(book) {
-  return {
-    skill_id: book.type_id,
-    name: book.name,
-    group: book.group,
-    trained_level: 0,
-    active_level: 0,
-    skillpoints: 0,
-    absorbed: false, // 技能书还躺在背包里
-    quantity: book.quantity || 0,
-  };
-}
-
-function mergedSkillRows() {
-  const rows = [...(state.skillRows || [])];
-  if (!state.skillShowAll) return rows;
-  const seen = new Set(rows.map((r) => String(r.skill_id)));
-  const books = new Map();
-  for (const book of state.skillUnabsorbed || []) {
-    const key = String(book.type_id);
-    if (seen.has(key)) continue; // 这个号已经吸收过了
-    const prev = books.get(key);
-    if (prev) prev.quantity += book.quantity || 0;
-    else books.set(key, { ...book, quantity: book.quantity || 0 });
-  }
-  for (const book of books.values()) {
-    rows.push(bookToRow(book));
-  }
-  return rows;
-}
-
-/** 把技能按组归拢一次，卡片和展开面板都用这份结果。 */
-function skillRowsByGroup() {
-  const map = new Map();
-  for (const s of mergedSkillRows()) {
-    const key = s.group || "未分组";
-    if (!map.has(key)) map.set(key, []);
-    map.get(key).push(s);
-  }
-  return map;
-}
-
-function skillMatches(s, query) {
-  return !query || String(s.name || "").toLowerCase().includes(query);
-}
-
-function renderSkillCards() {
-  const host = $("skillGroups");
-  const groups = state.skillGroups || [];
-  const byGroup = skillRowsByGroup();
-  // 「显示未吸收技能」时，可能出现整组都没学过的技能：by_group 里没有这个组，
-  // 但 data 里有它的技能。补出卡片，否则那些技能根本看不到。
-  const known = new Set(groups.map((g) => g.group || "未分组"));
-  const extras = [...byGroup.keys()]
-    .filter((key) => !known.has(key))
-    .map((key) => ({ group: key, skills: 0, sp: 0 }));
-  const allGroups = [...groups, ...extras];
-  const query = (state.skillQuery || "").trim().toLowerCase();
-  const selected = state.skillGroup || "";
-
-  const cards = [];
-  for (const g of allGroups) {
-    const key = g.group || "未分组";
-    const skills = byGroup.get(key) || [];
-    // 搜索：组名命中，或组里任一技能名命中
-    const hit = !query || key.toLowerCase().includes(query) || skills.some((s) => skillMatches(s, query));
-    if (!hit) continue;
-    const on = key === selected;
-    cards.push(`<button type="button" class="skill-tile${on ? " active" : ""}" data-group="${escapeHtml(key)}"
-              title="${escapeHtml(key)} · ${fmtInt(g.sp)} SP · ${fmtInt(g.skills || 0)} 项已训练">
-      <span class="skill-tile-icon">${escapeHtml(key.slice(0, 1))}</span>
-      <span class="skill-tile-name">${escapeHtml(key)}</span>
-      <span class="skill-tile-count">${fmtInt(g.skills || 0)}${g.total && g.total > g.skills ? ` / ${fmtInt(g.total)}` : ""}</span>
-      <span class="skill-tile-caret">${on ? "▼" : "▶"}</span>
-    </button>`);
-  }
-
-  host.innerHTML = cards.join("");
-  $("skillEmpty").hidden = cards.length > 0;
-}
-
-/** 当前选中组的完整目录（SDE 全量 + 角色训练状态 + 背包未吸收书）。 */
-async function loadSkillGroupDetail(group) {
-  const seq = ++state.skillGroupSeq;
-  const params = new URLSearchParams({ group, only_trained: "false" });
-  if (state.characterId) params.set("character_id", state.characterId);
-  try {
-    const { rows } = await fetchAllSkillRows(params);
-    if (seq !== state.skillGroupSeq) return; // 期间又点了别的组，丢弃这次结果
-    state.skillGroupRows = { group, rows };
-  } catch (_) {
-    if (seq !== state.skillGroupSeq) return;
-    state.skillGroupRows = { group, rows: [] };
-  }
-  renderSkillDetail();
-}
-
-/** 该组里还躺在背包、没吸收的技能书（和「已吸收未训练」不是一回事）。 */
-function unabsorbedBooksForGroup(group) {
-  const known = new Set((state.skillRows || []).map((r) => String(r.skill_id)));
-  const out = [];
-  for (const book of state.skillUnabsorbed || []) {
-    if (book.group !== group) continue;
-    if (known.has(String(book.type_id))) continue;
-    out.push(bookToRow(book));
-  }
-  return out;
-}
-
-/** 按钮文案 / 高亮跟着 state.skillShowAll 走，加载和点击两处都用它。 */
-function syncSkillShowAllButton() {
-  const btn = $("btnSkillShowAll");
-  if (!btn) return;
-  btn.textContent = state.skillShowAll ? "只看已训练" : "显示未吸收 / 未训练";
-  btn.classList.toggle("primary", Boolean(state.skillShowAll));
-}
-
-/** 选中的组在卡片网格下面单独展开，卡片本身不变形。 */
-function renderSkillDetail() {
-  const host = $("skillGroupDetail");
-  if (!host) return;
-  const key = state.skillGroup || "";
-  if (!key) {
-    host.hidden = true;
-    host.innerHTML = "";
-    return;
-  }
-
-  const cache = state.skillGroupRows;
-  const loaded = cache && cache.group === key ? cache.rows : null;
-  const queueMap = new Map((state.skillQueue || []).map((q) => [String(q.skill_id), q]));
-  const query = (state.skillQuery || "").trim().toLowerCase();
-
-  const all = loaded ? [...loaded, ...unabsorbedBooksForGroup(key)] : [];
-  // 默认只列训练过的；按钮打开才把「已吸收未训练 / 未吸收」一起列出来
-  const visible = state.skillShowAll
-    ? all
-    : all.filter((s) => (s.trained_level || 0) > 0);
-  const shown = query ? visible.filter((s) => skillMatches(s, query)) : visible;
-  const countText = loaded
-    ? `${fmtInt(shown.length)} 项${shown.length !== all.length ? ` / 共 ${fmtInt(all.length)} 项` : ""}`
-    : "加载中…";
-
-  host.hidden = false;
-  host.innerHTML = `<div class="skill-detail-head">
-      <b>${escapeHtml(key)}</b>
-      <span class="hint small">${countText}</span>
-      <button class="btn ghost tiny" type="button" data-close="1">收起</button>
-    </div>
-    ${
-      loaded
-        ? shown.length
-          ? shown.map((s) => skillRowHtml(s, queueMap)).join("")
-          : `<div class="skill-row"><span class="skill-name muted">这一组没有匹配的技能</span></div>`
-        : `<div class="skill-row"><span class="skill-name muted">正在加载该组技能…</span></div>`
-    }`;
-}
-
-/** 点卡片 = 选中 / 取消选中；同一时刻只有一个组展开。 */
-function selectSkillGroup(group) {
-  const next = group || "";
-  state.skillGroup = state.skillGroup === next ? "" : next;
-  state.skillGroupRows = null;
-  renderSkillCards();
-  renderSkillDetail();
-  if (state.skillGroup) loadSkillGroupDetail(state.skillGroup);
-}
-
-function skillRowHtml(s, queueMap) {
-  const trained = s.trained_level || 0;
-  const queued = queueMap.get(String(s.skill_id));
-  const levels = [1, 2, 3, 4, 5]
-    .map((n) => `<i class="${n <= trained ? "on" : ""}"></i>`)
-    .join("");
-  let text = `Lv${s.active_level || 0}`;
-  let cls = "";
-  if (queued) {
-    text = `训练中 → ${queued.finished_level}${skillQueueLeft(queued.finish_date)}`;
-    cls = "queue";
-  } else if (s.absorbed === false) {
-    // 技能书还躺在背包里：ESI 的 /skills/ 根本不会返回这条，所以跟下面那种不是一回事
-    text = s.quantity ? `未吸收 ×${fmtInt(s.quantity)}` : "未吸收";
-    cls = "absent";
-  } else if (trained <= 0) {
-    // 书吃了但一级没练：技能列表里有记录，只是 trained/active 都是 0
-    text = "已吸收 · 未训练";
-    cls = "off";
-  } else if ((s.active_level || 0) < trained) {
-    // 训练过但当前没生效（被剥离、没重新分配等）
-    text = `未生效 · 已训练 ${trained} 级`;
-    cls = "warn";
-  } else if (trained >= 5) {
-    text = "✓ 已满级";
-    cls = "done";
-  }
-  const flag =
-    !queued && trained > 0 && (s.active_level || 0) < trained
-      ? `<span class="flag" title="已训练 ${trained} 级，当前只生效 ${s.active_level} 级">⚠</span>`
-      : "";
-  const sp = s.skillpoints ? ` · ${fmtInt(s.skillpoints)} SP` : "";
-  return `<div class="skill-row">
-    <span class="skill-name" title="${escapeHtml(s.name)}${sp}">${escapeHtml(s.name)}${flag}</span>
-    <span class="skill-levels" title="已训练 ${trained} / 5">${levels}</span>
-    <span class="skill-state ${cls}">${text}</span>
-  </div>`;
-}
-
-/** 队列里这一项的剩余时间，游戏里就写在技能名后面。 */
-function skillQueueLeft(finishDate) {
-  if (!finishDate) return "";
-  const ms = new Date(finishDate).getTime() - Date.now();
-  if (!Number.isFinite(ms) || ms <= 0) return "";
-  return ` · 剩余 ${fmtDuration(ms / 1000)}`;
-}
-
-/** 「3 天 4 小时」这种时长，比秒数好读。 */
-function fmtDuration(seconds) {
-  if (!seconds || seconds < 60) return `${Math.max(0, Math.round(seconds || 0))} 秒`;
-  const d = Math.floor(seconds / 86400);
-  const h = Math.floor((seconds % 86400) / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  if (d) return `${d} 天 ${h} 小时`;
-  if (h) return `${h} 小时 ${m} 分`;
-  return `${m} 分`;
-}
-
-async function showSkillQueue() {
-  const params = new URLSearchParams();
-  if (state.characterId) params.set("character_id", state.characterId);
-  const body = await api("/api/skills/queue?" + params.toString());
-  const rows = body.data || [];
-  const meta = body.meta || {};
-  const list = rows.length
-    ? `<table class="journal-table">
-         <thead><tr><th>#</th><th>技能</th><th class="num">目标等级</th><th>完成时间</th></tr></thead>
-         <tbody>${rows
-           .map(
-             (r) => `<tr>
-               <td class="mono">${r.position + 1}</td>
-               <td>${escapeHtml(r.name)}</td>
-               <td class="num">${r.finished_level}</td>
-               <td class="mono">${String(r.finish_date || "").replace("T", " ").slice(5, 16)}</td>
-             </tr>`
-           )
-           .join("")}</tbody>
-       </table>`
-    : `<p class="modal-note">训练队列是空的。</p>`;
-  await showModal({
-    title: `训练队列（${rows.length}）`,
-    html: `${meta.seconds ? `<p class="modal-note">全部练完还要 ${fmtDuration(meta.seconds)}</p>` : ""}${list}`,
-    confirmText: "关闭",
-    cancelText: "",
   });
 }
 
@@ -2706,16 +2115,6 @@ function readUrl() {
 // ---------- 更新作业 ----------
 let logSource = null;
 
-function pushLog(level, message) {
-  $("logPanel").hidden = false;
-  const body = $("logBody");
-  const line = document.createElement("div");
-  line.className = level;
-  line.textContent = `[${level}] ${message}`;
-  body.appendChild(line);
-  body.scrollTop = body.scrollHeight;
-}
-
 async function triggerUpdate() {
   try {
     $("btnUpdate").disabled = true;
@@ -2779,17 +2178,6 @@ function watchJob(jobId) {
     logSource = null;
     $("btnUpdate").disabled = false;
   };
-}
-
-// ---------- 事件绑定 ----------
-function escapeHtml(text) {
-  return String(text ?? "").replace(/[&<>"']/g, (c) => (
-    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
-  ));
-}
-function truncate(text, n) {
-  const s = String(text ?? "");
-  return s.length > n ? s.slice(0, n - 1) + "…" : s;
 }
 
 let searchTimer = null;
