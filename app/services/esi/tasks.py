@@ -72,6 +72,11 @@ DEFAULT_CHAIN: tuple[str, ...] = (
 # 同时避免 auth → scheduler → jobs 的循环导入。
 CHARACTER_CHAIN: tuple[str, ...] = (
     "assets",
+    # 资产一入库就按市场价重估：prices 是全局任务（不需要角色），
+    # 作业执行器只会在第一个角色上跑它一次；1 小时内的缓存命中会直接跳过，
+    # 所以「添加角色」不会每次都真的去打一遍 Fuzzwork。
+    # 不放在这里的话，新角色的资产会先用 SDE 底价顶着，直到调度器下一轮才变市场价。
+    "prices",
     "wallet",
     "journal",
     "market_orders",

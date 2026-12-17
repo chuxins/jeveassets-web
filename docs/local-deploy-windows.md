@@ -305,6 +305,21 @@ EVE 对「请求了但应用没勾选」的 scope 直接报 `invalid scope`，�
 实测：补齐 358 个类型 / 20 个组，技能 185/185 全部中文，例如
 `巡航导弹概论 [导弹] Lv5`、`艾玛巡洋舰操作 [飞船操控学] Lv5`、`高级武器升级研究 [工程学] Lv4`。
 
+### 首次添加角色就按市场价估值
+
+授权成功后触发的作业链：
+
+```text
+assets → prices → wallet → journal → market_orders → contracts → skills → skillqueue → names
+```
+
+- `prices` 紧跟在 `assets` 后面：资产一入库就重新定价，不会先用 SDE 底价顶到下一轮调度
+- `prices` 是**全局任务**（`requires_character=False`），作业执行器只在第一个角色上跑一次；
+  1 小时内命中缓存会直接跳过，所以连加几个角色也不会反复打 Fuzzwork
+- 默认估值口径 `sell_avg` = 按量加权的卖价均值，即市场价，不是 SDE `base_price`
+- 价格来源 `PRICE_SOURCE=fuzzwork`，是公开聚合接口，**不需要角色授权**；
+  `esi-markets.read_character_orders.v1` 只用于「市场订单」面板（个人挂单），两者别混淆
+
 ## 坑与对策
 
 
