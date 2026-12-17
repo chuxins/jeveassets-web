@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime
 from urllib.parse import quote
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response
@@ -508,15 +509,32 @@ def me(user: User = Depends(current_user), db: Session = Depends(get_db)) -> MeO
     # 保证换了设备看不到别人授权的角色
     from app.api.deps import user_characters
 
-    for character in user_characters(db, user):
-        asset_count = int(
-            db.scalar(select(func.count()).select_from(Asset).where(Asset.character_id == character.id)) or 0
-        )
-        last_update = db.scalar(
-            select(TaskState.last_run).where(
-                TaskState.character_id == character.id, TaskState.task_type == "assets"
+    visible = user_characters(db, user)
+    ids = [c.id for c in visible]
+    # 两条聚合查询代替「每个角色各查两次」的 N+1（52 个号以前是 104 次查询）
+    asset_counts: dict[int, int] = {}
+    last_updates: dict[int, datetime | None] = {}
+    if ids:
+        asset_counts = {
+            cid: int(count)
+            for cid, count in db.execute(
+                select(Asset.character_id, func.count())
+                .where(Asset.character_id.in_(ids))
+                .group_by(Asset.character_id)
             )
-        )
+        }
+        last_updates = {
+            cid: last_run
+            for cid, last_run in db.execute(
+                select(TaskState.character_id, TaskState.last_run).where(
+                    TaskState.character_id.in_(ids), TaskState.task_type == "assets"
+                )
+            )
+        }
+
+    for character in visible:
+        asset_count = asset_counts.get(character.id, 0)
+        last_update = last_updates.get(character.id)
         characters.append(
             CharacterOut(
                 id=character.id,

@@ -1782,6 +1782,20 @@ async function loadSkills() {
 }
 
 /** 已训练技能 + （开关打开时）背包里还没吸收的技能书。 */
+/** 背包里的技能书 → 技能行（未吸收），两处合并逻辑共用一种形状。 */
+function bookToRow(book) {
+  return {
+    skill_id: book.type_id,
+    name: book.name,
+    group: book.group,
+    trained_level: 0,
+    active_level: 0,
+    skillpoints: 0,
+    absorbed: false, // 技能书还躺在背包里
+    quantity: book.quantity || 0,
+  };
+}
+
 function mergedSkillRows() {
   const rows = [...(state.skillRows || [])];
   if (!state.skillShowAll) return rows;
@@ -1795,16 +1809,7 @@ function mergedSkillRows() {
     else books.set(key, { ...book, quantity: book.quantity || 0 });
   }
   for (const book of books.values()) {
-    rows.push({
-      skill_id: book.type_id,
-      name: book.name,
-      group: book.group,
-      trained_level: 0,
-      active_level: 0,
-      skillpoints: 0,
-      absorbed: false, // 技能书还躺在背包里
-      quantity: book.quantity,
-    });
+    rows.push(bookToRow(book));
   }
   return rows;
 }
@@ -1882,16 +1887,7 @@ function unabsorbedBooksForGroup(group) {
   for (const book of state.skillUnabsorbed || []) {
     if (book.group !== group) continue;
     if (known.has(String(book.type_id))) continue;
-    out.push({
-      skill_id: book.type_id,
-      name: book.name,
-      group: book.group,
-      trained_level: 0,
-      active_level: 0,
-      skillpoints: 0,
-      absorbed: false,
-      quantity: book.quantity,
-    });
+    out.push(bookToRow(book));
   }
   return out;
 }
