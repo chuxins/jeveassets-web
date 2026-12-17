@@ -27,8 +27,8 @@ const state = {
   charRows: [],
   contractFilter: "active",
   loading: false,
-  // 技能面板：哪几组是展开的、是否连未学习技能一起列、搜索词
-  skillOpen: new Set(),
+  // 技能面板：当前选中的组（同一时刻只有一个）、是否连未学习技能一起列、搜索词
+  skillGroup: "",
   skillShowAll: false,
   skillQuery: "",
   skillGroups: [],
@@ -1702,7 +1702,7 @@ async function loadComparison() {
   });
 }
 
-// ---------- 技能（默认只看组卡片，点开某组才展开该组技能） ----------
+// ---------- 技能（组卡片只做选择器，选中的组在下面单独展开） ----------
 async function loadSkills() {
   const panel = $("skillPanel");
   // 跟随全局角色选择（顶部下拉 / 点角色卡），两处各管各的会让人以为「点了卡片没反应」
@@ -1746,9 +1746,10 @@ async function loadSkills() {
   }
 
   renderSkillCards();
+  renderSkillDetail();
 }
 
-/** 把技能按组归拢一次，卡片和展开内容都用这份结果。 */
+/** 把技能按组归拢一次，卡片和展开面板都用这份结果。 */
 function skillRowsByGroup() {
   const map = new Map();
   for (const s of state.skillRows || []) {
@@ -1759,55 +1760,82 @@ function skillRowsByGroup() {
   return map;
 }
 
+function skillMatches(s, query) {
+  return !query || String(s.name || "").toLowerCase().includes(query);
+}
+
 function renderSkillCards() {
   const host = $("skillGroups");
   const groups = state.skillGroups || [];
   const byGroup = skillRowsByGroup();
-  // 「显示未学习技能」时，可能出现整个组都还没学过的技能：by_group 里没有这个组，
+  // 「显示未学习技能」时，可能出现整组都没学过的技能：by_group 里没有这个组，
   // 但 data 里有它的技能。补出卡片，否则那些技能根本看不到。
   const known = new Set(groups.map((g) => g.group || "未分组"));
   const extras = [...byGroup.keys()]
     .filter((key) => !known.has(key))
     .map((key) => ({ group: key, skills: 0, sp: 0 }));
   const allGroups = [...groups, ...extras];
-  const queueMap = new Map((state.skillQueue || []).map((q) => [String(q.skill_id), q]));
   const query = (state.skillQuery || "").trim().toLowerCase();
+  const selected = state.skillGroup || "";
 
   const cards = [];
   for (const g of allGroups) {
     const key = g.group || "未分组";
     const skills = byGroup.get(key) || [];
-    const open = state.skillOpen.has(key);
     // 搜索：组名命中，或组里任一技能名命中
-    const groupHit = !query || key.toLowerCase().includes(query);
-    const skillHit = Boolean(query) && skills.some((s) => String(s.name || "").toLowerCase().includes(query));
-    if (!groupHit && !skillHit) continue;
-
-    const shown = groupHit
-      ? skills
-      : skills.filter((s) => String(s.name || "").toLowerCase().includes(query));
-    const bodyHtml = open
-      ? `<div class="skill-tile-body">${
-          shown.length
-            ? shown.map((s) => skillRowHtml(s, queueMap)).join("")
-            : `<div class="skill-row"><span class="skill-name muted">这一组没有匹配的技能</span></div>`
-        }</div>`
-      : "";
-
-    cards.push(`<div class="skill-tile-wrap${open ? " open" : ""}" data-group="${escapeHtml(key)}">
-      <button type="button" class="skill-tile${open ? " active" : ""}" data-group="${escapeHtml(key)}"
+    const hit = !query || key.toLowerCase().includes(query) || skills.some((s) => skillMatches(s, query));
+    if (!hit) continue;
+    const on = key === selected;
+    cards.push(`<button type="button" class="skill-tile${on ? " active" : ""}" data-group="${escapeHtml(key)}"
               title="${escapeHtml(key)} · ${fmtInt(g.sp)} SP · ${fmtInt(g.skills || 0)} 项已训练">
-        <span class="skill-tile-icon">${escapeHtml(key.slice(0, 1))}</span>
-        <span class="skill-tile-name">${escapeHtml(key)}</span>
-        <span class="skill-tile-count">${fmtInt(g.skills || 0)}</span>
-        <span class="skill-tile-caret">▶</span>
-      </button>
-      ${bodyHtml}
-    </div>`);
+      <span class="skill-tile-icon">${escapeHtml(key.slice(0, 1))}</span>
+      <span class="skill-tile-name">${escapeHtml(key)}</span>
+      <span class="skill-tile-count">${fmtInt(g.skills || 0)}</span>
+      <span class="skill-tile-caret">${on ? "▼" : "▶"}</span>
+    </button>`);
   }
 
   host.innerHTML = cards.join("");
   $("skillEmpty").hidden = cards.length > 0;
+}
+
+/** 选中的组在卡片网格下面单独展开，卡片本身不变形。 */
+function renderSkillDetail() {
+  const host = $("skillGroupDetail");
+  if (!host) return;
+  const key = state.skillGroup || "";
+  if (!key) {
+    host.hidden = true;
+    host.innerHTML = "";
+    return;
+  }
+
+  const queueMap = new Map((state.skillQueue || []).map((q) => [String(q.skill_id), q]));
+  const query = (state.skillQuery || "").trim().toLowerCase();
+  const all = skillRowsByGroup().get(key) || [];
+  const shown = query ? all.filter((s) => skillMatches(s, query)) : all;
+
+  host.hidden = false;
+  host.innerHTML = `<div class="skill-detail-head">
+      <b>${escapeHtml(key)}</b>
+      <span class="hint small">${fmtInt(shown.length)} 项${
+        shown.length !== all.length ? ` / 共 ${fmtInt(all.length)} 项` : ""
+      }</span>
+      <button class="btn ghost tiny" type="button" data-close="1">收起</button>
+    </div>
+    ${
+      shown.length
+        ? shown.map((s) => skillRowHtml(s, queueMap)).join("")
+        : `<div class="skill-row"><span class="skill-name muted">这一组没有匹配的技能</span></div>`
+    }`;
+}
+
+/** 点卡片 = 选中 / 取消选中；同一时刻只有一个组展开。 */
+function selectSkillGroup(group) {
+  const next = group || "";
+  state.skillGroup = state.skillGroup === next ? "" : next;
+  renderSkillCards();
+  renderSkillDetail();
 }
 
 function skillRowHtml(s, queueMap) {
@@ -1846,24 +1874,6 @@ function skillQueueLeft(finishDate) {
   const ms = new Date(finishDate).getTime() - Date.now();
   if (!Number.isFinite(ms) || ms <= 0) return "";
   return ` · 剩余 ${fmtDuration(ms / 1000)}`;
-}
-
-/** 卡片折叠：手风琴，展开一张时其他卡片自动收起；再点同一张就是收起。 */
-function toggleSkillGroup(group) {
-  if (!group) return;
-  const wasOpen = state.skillOpen.has(group);
-  state.skillOpen.clear();
-  if (!wasOpen) state.skillOpen.add(group);
-  renderSkillCards();
-  if (!wasOpen) {
-    // 展开后卡片会占满整行、把下面的卡片推走，把它滚进视野免得找不到
-    const el = [...document.querySelectorAll("#skillGroups .skill-tile-wrap")].find(
-      (node) => node.dataset && node.dataset.group === group
-    );
-    if (el && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    }
-  }
 }
 
 /** 「3 天 4 小时」这种时长，比秒数好读。 */
@@ -2823,11 +2833,16 @@ function bind() {
   on("skillGroups", "click", (e) => {
     const tile = e.target && e.target.closest ? e.target.closest(".skill-tile") : null;
     if (!tile) return;
-    toggleSkillGroup(tile.dataset.group || "");
+    selectSkillGroup(tile.dataset.group || "");
   });
   on("skillSearch", "input", (e) => {
     state.skillQuery = e.target.value;
     renderSkillCards();
+    renderSkillDetail();
+  });
+  on("skillGroupDetail", "click", (e) => {
+    const btn = e.target && e.target.closest ? e.target.closest("[data-close]") : null;
+    if (btn) selectSkillGroup("");
   });
   on("btnSkillShowAll", "click", () => {
     state.skillShowAll = !state.skillShowAll;

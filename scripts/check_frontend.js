@@ -962,11 +962,12 @@ async function runChecks() {
 
     const groups = store.get("skillGroups");
     const groupHtml = groups ? String(groups.innerHTML || "") : "";
-    // 默认折叠：只出组卡片，不展开技能行
-    const tiles = (groupHtml.match(/class="skill-tile-wrap/g) || []).length;
+    // 默认只出组卡片；点卡片才在下面的详情面板里展开技能
+    const tiles = (groupHtml.match(/class="skill-tile(?: active)?"/g) || []).length;
     checks.push(["技能组卡片", tiles === 2, `${tiles} 张`]);
-    const folded = !groupHtml.includes("skill-tile-body");
-    checks.push(["技能默认折叠", folded, folded ? "只显示组卡片" : "默认就展开了技能行"]);
+    const detail = store.get("skillGroupDetail");
+    const folded = !detail || detail.hidden !== false;
+    checks.push(["技能默认收起", folded, folded ? "详情面板隐藏" : "详情面板默认就展开了"]);
 
     const spEl = store.get("skillTotalSp");
     const spText = spEl ? String(spEl.textContent || "") : "";
