@@ -330,3 +330,37 @@ assets → prices → wallet → journal → market_orders → contracts → ski
 - **SDE 缺失不致命**：`bootstrap` 只打一行 `未找到 SDE`，表格退化成占位物品；补上 `_sde/` 再跑一次 `local.ps1 bootstrap` 即可。
 - **AI 洞察面板**：`AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` 三项填齐才启用，否则接口回 503、界面不显示。
 - **Docker 路线**：`docker-compose.yml` 用 `sqlite:////app/data/jeve.db` + `./data` 挂载，`Dockerfile` 已带 `alembic.ini` 与 `migrations`（启动时 `init_db()` 会自动 `alembic upgrade head`）。
+
+## 代码结构（2026-12 重构后）
+
+```text
+web/                     零构建 ES module，浏览器直接加载
+  app.js     2286 行     其余业务 + boot + bind（入口）
+  skills.js   305 行     技能面板：组卡片、组目录、训练队列
+  utils.js    166 行     格式化、转义、日志、通用弹窗
+  state.js     68 行     state + currentQuery/queryParams
+  api.js       56 行     fetch 封装 + 并发刷新签名
+  index.html / style.css
+
+app/services/
+  skills.py             未吸收技能书、组目录（从路由层搬出）
+  movement.py           变动明细与分品类对比（从 snapshot.py 拆出）
+  snapshot.py           快照生成/清理/绑定
+app/api/routes/
+  auth.py                OAuth 登录/回调/mock + /api/me
+  sessions.py            会话与设备管理
+```
+
+依赖方向单向：`state ← utils ← api ← skills ← app`；后端 `snapshot → movement`，
+`routes → services`，业务 SQL 不再写在路由里。
+
+## 服务器运维（已在 47.108.149.69 配置）
+
+| 项目 | 配置 |
+| --- | --- |
+| 日志容量 | `/etc/systemd/journald.conf.d/jeve.conf`：SystemMaxUse=200M，保留 30 天 |
+| 数据库备份 | `/usr/local/bin/jeve-backup.sh`，cron `10 4 * * *`，保留最近 7 份（`data/backups/`） |
+| 健康探测 | `/usr/local/bin/jeve-healthcheck.sh`，cron `*/5 * * * *`，失败写 `logger -t jeve-health` |
+| 备份日志 | `journalctl -t jeve-backup` |
+
+手工恢复：`cp data/backups/jeve-YYYYMMDD-HHMMSS.db data/jeve.db && systemctl restart jeve-web`
