@@ -4,15 +4,77 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import current_user, resolve_character_scope
 from app.db import get_db
-from app.models import CharacterSkill, ItemType, SkillQueueItem, User
+from app.models import Asset, CharacterSkill, ItemType, SkillQueueItem, User
 from app.services.esi.getters.skills import skills_summary
 
 router = APIRouter(prefix="/api", tags=["skills"])
+
+
+def unabsorbed_skill_books(db: Session, character_ids: list[int]) -> list[dict[str, Any]]:
+    """背包里还没「吸收」的技能书。
+
+    和「已吸收但没训练」是两回事：
+    - 已吸收未训练：`character_skills` 里有这条记录，只是 trained/active 都是 0；
+    - 未吸收：技能书还躺在资产里（ESI 的 /skills/ 根本不会返回它），
+      角色技能列表里查不到。以前这两类混在一个「未学习」里，分不清。
+
+    技能书的 type_id 与技能本身相同（category=Skill），所以直接拿资产里的
+    type_id 去减角色已吸收的 skill_id 就够了。
+    """
+    if not character_ids:
+        return []
+
+    absorbed = {
+        int(sid)
+        for (sid,) in db.execute(
+            select(CharacterSkill.skill_id).where(CharacterSkill.character_id.in_(character_ids))
+        )
+    }
+    rows = db.execute(
+        select(
+            Asset.character_id,
+            Asset.type_id,
+            func.sum(Asset.quantity).label("quantity"),
+            ItemType.name,
+            ItemType.name_zh,
+            func.coalesce(ItemType.group_name_zh, ItemType.group_name).label("group_name"),
+        )
+        .select_from(Asset)
+        .join(ItemType, ItemType.type_id == Asset.type_id)
+        .where(
+            Asset.character_id.in_(character_ids),
+            ItemType.category_name == "Skill",
+        )
+        .group_by(
+            Asset.character_id,
+            Asset.type_id,
+            ItemType.name,
+            ItemType.name_zh,
+            ItemType.group_name_zh,
+            ItemType.group_name,
+        )
+    ).all()
+
+    out: list[dict[str, Any]] = []
+    for character_pk, type_id, quantity, name, name_zh, group_name in rows:
+        if int(type_id) in absorbed:
+            continue
+        out.append(
+            {
+                "character_id": character_pk,
+                "type_id": int(type_id),
+                "name": name_zh or name or f"技能 #{type_id}",
+                "group": group_name or "未分组",
+                "quantity": int(quantity or 0),
+            }
+        )
+    out.sort(key=lambda r: (r["group"], r["name"]))
+    return out
 
 
 @router.get("/skills")
@@ -106,6 +168,8 @@ def list_skills(
 
     summary = skills_summary(db, ids)
     summary["queue"] = queue
+    # 背包里还没吸收的技能书（和「已吸收未训练」是两类，前端分别标记）
+    summary["unabsorbed"] = unabsorbed_skill_books(db, ids)
     return {
         "data": page_rows,
         "meta": {"total": total, "page": page, "page_size": page_size},

@@ -1116,6 +1116,7 @@ table.is-loading::after {
 .skill-state.queue { color: var(--warn); }
 .skill-state.off { color: var(--muted); opacity: .7; }
 .skill-state.warn { color: var(--warn); }
+.skill-state.absent { color: #c58af9; }
 .control.small { padding: 3px 6px; font-size: 12px; }
 
 /* ---------- 标签 ---------- */

@@ -34,6 +34,7 @@ const state = {
   skillGroups: [],
   skillRows: [],
   skillQueue: [],
+  skillUnabsorbed: [],
 };
 
 const $ = (id) => document.getElementById(id);
@@ -1724,6 +1725,8 @@ async function loadSkills() {
   state.skillGroups = sum.by_group || [];
   state.skillRows = body.data || [];
   state.skillQueue = sum.queue || [];
+  // 背包里还没吸收的技能书（ESI 的 /skills/ 不会返回它们）
+  state.skillUnabsorbed = sum.unabsorbed || [];
 
   // 顶部：大标题 + 总技能点，和游戏里一样
   $("skillTotalSp").textContent = fmtInt(sum.total_sp || 0);
@@ -1741,7 +1744,7 @@ async function loadSkills() {
 
   const showAllBtn = $("btnSkillShowAll");
   if (showAllBtn) {
-    showAllBtn.textContent = state.skillShowAll ? "只看已训练" : "显示未吸收技能";
+    showAllBtn.textContent = state.skillShowAll ? "只看已训练" : "显示未吸收 / 未训练";
     showAllBtn.classList.toggle("primary", Boolean(state.skillShowAll));
   }
 
@@ -1749,10 +1752,38 @@ async function loadSkills() {
   renderSkillDetail();
 }
 
+/** 已训练技能 + （开关打开时）背包里还没吸收的技能书。 */
+function mergedSkillRows() {
+  const rows = [...(state.skillRows || [])];
+  if (!state.skillShowAll) return rows;
+  const seen = new Set(rows.map((r) => String(r.skill_id)));
+  const books = new Map();
+  for (const book of state.skillUnabsorbed || []) {
+    const key = String(book.type_id);
+    if (seen.has(key)) continue; // 这个号已经吸收过了
+    const prev = books.get(key);
+    if (prev) prev.quantity += book.quantity || 0;
+    else books.set(key, { ...book, quantity: book.quantity || 0 });
+  }
+  for (const book of books.values()) {
+    rows.push({
+      skill_id: book.type_id,
+      name: book.name,
+      group: book.group,
+      trained_level: 0,
+      active_level: 0,
+      skillpoints: 0,
+      absorbed: false, // 技能书还躺在背包里
+      quantity: book.quantity,
+    });
+  }
+  return rows;
+}
+
 /** 把技能按组归拢一次，卡片和展开面板都用这份结果。 */
 function skillRowsByGroup() {
   const map = new Map();
-  for (const s of state.skillRows || []) {
+  for (const s of mergedSkillRows()) {
     const key = s.group || "未分组";
     if (!map.has(key)) map.set(key, []);
     map.get(key).push(s);
@@ -1849,9 +1880,13 @@ function skillRowHtml(s, queueMap) {
   if (queued) {
     text = `训练中 → ${queued.finished_level}${skillQueueLeft(queued.finish_date)}`;
     cls = "queue";
+  } else if (s.absorbed === false) {
+    // 技能书还躺在背包里：ESI 的 /skills/ 根本不会返回这条，所以跟下面那种不是一回事
+    text = s.quantity ? `未吸收 ×${fmtInt(s.quantity)}` : "未吸收";
+    cls = "absent";
   } else if (trained <= 0) {
-    // 技能书没吃/没学：玩家口语里就是「未吸收」
-    text = "未吸收";
+    // 书吃了但一级没练：技能列表里有记录，只是 trained/active 都是 0
+    text = "已吸收 · 未训练";
     cls = "off";
   } else if ((s.active_level || 0) < trained) {
     // 训练过但当前没生效（被剥离、没重新分配等）
