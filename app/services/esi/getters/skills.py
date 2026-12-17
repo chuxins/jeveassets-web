@@ -226,7 +226,11 @@ def skills_summary(db: Session, character_ids: list[int]) -> dict[str, Any]:
         int(gid): int(total)
         for gid, total in db.execute(
             select(ItemType.group_id, func.count())
-            .where(ItemType.category_name == "Skill", ItemType.group_id.is_not(None))
+            .where(
+                ItemType.category_name == "Skill",
+                ItemType.group_id.is_not(None),
+                ItemType.published.is_not(False),   # 未发布/占位条目客户端不显示
+            )
             .group_by(ItemType.group_id)
         )
     }

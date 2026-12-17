@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 import httpx
-from sqlalchemy import func, or_, select, union
+from sqlalchemy import and_, func, or_, select, union
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -55,7 +55,13 @@ def missing_meta_types(db: Session, limit: int = 20000) -> list[int]:
                 ItemType.type_id.in_(select(used.c.type_id)),
                 ItemType.category_name == "Skill",
             ),
-            or_(ItemType.name_zh.is_(None), ItemType.group_id.is_(None)),
+            or_(
+                ItemType.name_zh.is_(None),
+                ItemType.group_id.is_(None),
+                # 只对技能补 published：全量 3.8 万物品逐个查太慢，
+                # 而技能目录要用它过滤未发布/占位条目
+                and_(ItemType.category_name == "Skill", ItemType.published.is_(None)),
+            ),
         )
         .order_by(ItemType.type_id)
         .limit(limit)
@@ -90,16 +96,19 @@ def _get_json(client: httpx.Client, path: str, retries: int = 2) -> dict[str, An
     return None
 
 
-def _fetch_type(client: httpx.Client, type_id: int) -> tuple[int, str | None, int | None]:
+def _fetch_type(client: httpx.Client, type_id: int) -> tuple[int, str | None, int | None, bool | None]:
     payload = _get_json(client, f"/universe/types/{type_id}/")
     if not payload:
-        return type_id, None, None
+        return type_id, None, None, None
     name = str(payload.get("name") or "").strip() or None
     try:
         group_id = int(payload["group_id"]) if payload.get("group_id") is not None else None
     except (TypeError, ValueError):
         group_id = None
-    return type_id, name, group_id
+    published = payload.get("published")
+    if not isinstance(published, bool):
+        published = None
+    return type_id, name, group_id, published
 
 
 def _fetch_group(client: httpx.Client, group_id: int) -> tuple[int, str | None]:
@@ -132,10 +141,10 @@ def _run_parallel(items, worker, progress=None, label: str = ""):
 
 def fetch_type_meta(
     type_ids: list[int], progress: Callable[[str, str], None] | None = None
-) -> dict[int, tuple[str | None, int | None]]:
-    """返回 {type_id: (中文名, group_id)}。"""
+) -> dict[int, tuple[str | None, int | None, bool | None]]:
+    """返回 {type_id: (中文名, group_id, published)}。"""
     result = _run_parallel(type_ids, _fetch_type, progress, "物品中文名")
-    return {tid: (name, gid) for tid, name, gid in result}
+    return {tid: (name, gid, published) for tid, name, gid, published in result}
 
 
 def fetch_group_names(
@@ -160,7 +169,13 @@ def schedule_backfill(db: Session, type_ids: Any) -> bool:
         .select_from(ItemType)
         .where(
             ItemType.type_id.in_(list(ids)),
-            or_(ItemType.name_zh.is_(None), ItemType.group_id.is_(None)),
+            or_(
+                ItemType.name_zh.is_(None),
+                ItemType.group_id.is_(None),
+                # 只对技能补 published：全量 3.8 万物品逐个查太慢，
+                # 而技能目录要用它过滤未发布/占位条目
+                and_(ItemType.category_name == "Skill", ItemType.published.is_(None)),
+            ),
         )
     )
     if not missing:
@@ -212,6 +227,10 @@ class TypeNamesGetter(BaseGetter):
                 if group_id and obj.group_id != group_id:
                     obj.group_id = int(group_id)
                     changed = True
+                published = row.get("published")
+                if published is not None and obj.published != published:
+                    obj.published = bool(published)
+                    changed = True
                 group_zh = row.get("group_name_zh")
                 if group_zh and obj.group_name_zh != group_zh:
                     obj.group_name_zh = group_zh
@@ -239,8 +258,13 @@ class TypeNamesGetter(BaseGetter):
                 progress("info", f"需要补中文名的物品：{len(types)} 个")
             meta = fetch_type_meta(types, progress)
             rows = [
-                {"type_id": tid, "name_zh": name_zh, "group_id": group_id}
-                for tid, (name_zh, group_id) in meta.items()
+                {
+                    "type_id": tid,
+                    "name_zh": name_zh,
+                    "group_id": group_id,
+                    "published": published,
+                }
+                for tid, (name_zh, group_id, published) in meta.items()
             ]
             written += self.persist(db, None, rows)
             db.flush()

@@ -107,6 +107,11 @@ class ItemType(Base):
     # 官方中文名（ESI /universe/types/{id}/?language=zh）。为空表示还没抓过。
     # 存储层保留英文 `name`，展示和搜索优先用这一列。
     name_zh: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # ESI /universe/types/{id} 的 published：False 表示未发布/占位条目。
+    # 技能目录按 SDE 全量列，但客户端只显示已发布的，所以要用它过滤（飞船操控学
+    # SDE 104 个、客户端 91 个）。None = 还没抓过。
+    published: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+
     # SDE 的 items.xml 只带组名不带组 id，group_id 只能从 ESI 的 type 端点补
     group_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     group_name_zh: Mapped[str | None] = mapped_column(String(255), nullable=True)

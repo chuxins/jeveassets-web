@@ -1775,11 +1775,7 @@ async function loadSkills() {
     .filter(Boolean)
     .join(" · ");
 
-  const showAllBtn = $("btnSkillShowAll");
-  if (showAllBtn) {
-    showAllBtn.textContent = state.skillShowAll ? "只看已训练" : "显示未吸收 / 未训练";
-    showAllBtn.classList.toggle("primary", Boolean(state.skillShowAll));
-  }
+  syncSkillShowAllButton();
 
   renderSkillCards();
   renderSkillDetail();
@@ -1900,6 +1896,14 @@ function unabsorbedBooksForGroup(group) {
   return out;
 }
 
+/** 按钮文案 / 高亮跟着 state.skillShowAll 走，加载和点击两处都用它。 */
+function syncSkillShowAllButton() {
+  const btn = $("btnSkillShowAll");
+  if (!btn) return;
+  btn.textContent = state.skillShowAll ? "只看已训练" : "显示未吸收 / 未训练";
+  btn.classList.toggle("primary", Boolean(state.skillShowAll));
+}
+
 /** 选中的组在卡片网格下面单独展开，卡片本身不变形。 */
 function renderSkillDetail() {
   const host = $("skillGroupDetail");
@@ -1917,7 +1921,11 @@ function renderSkillDetail() {
   const query = (state.skillQuery || "").trim().toLowerCase();
 
   const all = loaded ? [...loaded, ...unabsorbedBooksForGroup(key)] : [];
-  const shown = query ? all.filter((s) => skillMatches(s, query)) : all;
+  // 默认只列训练过的；按钮打开才把「已吸收未训练 / 未吸收」一起列出来
+  const visible = state.skillShowAll
+    ? all
+    : all.filter((s) => (s.trained_level || 0) > 0);
+  const shown = query ? visible.filter((s) => skillMatches(s, query)) : visible;
   const countText = loaded
     ? `${fmtInt(shown.length)} 项${shown.length !== all.length ? ` / 共 ${fmtInt(all.length)} 项` : ""}`
     : "加载中…";
@@ -2964,8 +2972,9 @@ function bind() {
   });
   on("btnSkillShowAll", "click", () => {
     state.skillShowAll = !state.skillShowAll;
-    // 切换的是服务端过滤条件（only_trained），得重新拉一次
-    loadSkills().catch((err) => pushLog("error", String(err.message || err)));
+    syncSkillShowAllButton();
+    // 组详情已经拉了全量目录，这里只做本地过滤，不重新请求
+    renderSkillDetail();
   });
 
   on("btnContractValuate", "click", async (e) => {

@@ -113,6 +113,7 @@ def group_catalog(db: Session, ids: list[int], group: str) -> list[dict[str, Any
         ).where(
             ItemType.category_name == "Skill",
             ItemType.group_id.in_(gids),
+            ItemType.published.is_not(False),  # 和客户端一致：不列未发布/占位技能
         )
     ).all()
 
