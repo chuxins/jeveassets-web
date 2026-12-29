@@ -1019,7 +1019,7 @@ skill_queue        queue_position, skill_id, finished_level,
 | 端到端（P1c） | Playwright：登录 → 更新 → 筛选 → 导出 |
 | 回归 | 保留上游做"对拍基准"：同一份数据双端算，差异清单化 |
 
-当前基线：**单元 122 项 + 前端自检 24 项**全绿（`python -m unittest discover -s tests -t .`
+当前基线：**单元 236 项 + 前端自检 59 项**全绿（`python -m unittest discover -s tests -t .`
 与 `node scripts/check_frontend.js`）。
 
 单元测试按模块分：
@@ -1055,7 +1055,7 @@ test_isolation.py         多角色数据隔离
 | **P1b-2** | 钱包余额 / 流水 / 挂单、合同 + 物品明细 + 方向感知估值、标签、自定义列 | 商人的钱看得见 | ✅ |
 | **P1c** | Alembic 迁移、服务端会话 + 设备隔离、部署链路 | schema 可演进、一台设备一套角色 | ✅ |
 | **P1c-2** | 跨角色对比、技能与训练队列 | 横向比较 + 角色成长 | ✅ |
-| P1d | 其余 19 种 TaskType（蓝图/工业/采矿/standings/邮件…） | 对标上游核心功能 | 6–8 人日 |
+| P1d | 其余 18 种 TaskType（`tasks.py` 共 32 种，`GETTERS` 已实装 14 种；待做：蓝图/工业/采矿/声望/克隆/行星/建筑/派系战争等） | 对标上游核心功能 | 6–8 人日 |
 | ~~P1c-React~~ | ~~React 18 + TanStack + ECharts~~ | **已决定不做**：2,386 行零构建 SPA 够用，引入构建链的收益撑不起维护成本 | ❌ |
 | ~~P1c-Redis~~ | ~~Redis / RQ~~ | **不做**：单进程线程 + 心跳恢复够用，加外部依赖只增加故障面 | ❌ |
 | ~~P1c-多用户~~ | ~~多用户~~ | **不在范围**：单操作者自建工具 | ❌ |

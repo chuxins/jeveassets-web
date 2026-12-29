@@ -1232,17 +1232,18 @@ app/
       client.py            重试/限流/分页/304 + 错误预算闸门
       budget.py            ESI 错误配额协调器（单飞 + 冷却）
       base_getter.py       缓存 TTL + 错误分支 + task_state（全局/角色）
-      tasks.py             27 种 TaskType（P1a 实装 5 种）
-      getters/{assets,item_types,locations,names,prices}.py
+      tasks.py             32 种 TaskType（已实装 14 种）
+      getters/             assets, contracts, item_types, locations, location_names,
+                           names, prices, skills, snapshot, type_names, wallet
 web/                       零构建前端（index.html / app.js / style.css）
 tests/                     valuation / filter / assets 扁平化 / price 解析与 i18n
 scripts/                   smoke.py 端到端冒烟、check_price*.py / check_value.py 诊断
 docs/design.md             技术设计文档
 ```
 
-## 已验证（P1a 冒烟）
+## 已验证
 
-- 单元测试 40 项全绿：`python -m unittest discover -s tests -t .`
+- 单元测试 236 项全绿：`python -m unittest discover -s tests -t .`
 - 端到端 27 项检查全绿：`python scripts/smoke.py http://127.0.0.1:8123`
 - SDE 导入：38,651 物品 / 15,032 地点 / 11,286 兜底价
 - 演示数据：170 条资产、100 条自定义价，含装配船父子层级
@@ -1254,17 +1255,32 @@ docs/design.md             技术设计文档
   facets 同时给 `value`（英文，筛选用）和 `label`（中文，展示用）
 - 并发：调度器线程 + 请求线程抢写锁不再报 `database is locked`（busy_timeout=15s）
 
+## 已实现（P1b / P1c 之后）
+
+- 资产快照与历史曲线、分品类变化对比
+- 保存的筛选方案、标签、自定义列、隐藏列偏好
+- 钱包余额 / 流水 / 挂单、合同 + 物品明细 + 方向感知估值
+- 跨角色对比、技能与训练队列
+- Alembic 迁移（启动时自动 `upgrade head`）
+- 服务端会话 + 设备隔离
+- 多角色故障隔离：失败退避、游标轮转、任务级异常隔离
+- Windows → GitHub → 服务器部署链路
+
 ## 尚未实现
 
-P1b：
+P1d（路线图见 `docs/design.md` §16）：
 
-- 其余 22 种 TaskType（公司资产、蓝图、合同、市场订单、工业、挖矿、声望…）
-- 用户自定义筛选方案持久化、标签、自定义列
-- 资产快照与历史曲线（用于「这个月涨了多少」）
+- 其余 18 种 TaskType：`account_balance`、`blueprints`、`contract_items`、`contract_prices`、`clones`、`divisions`、`industry_jobs`、`mining`、`public_market_orders`、`owner`、`faction_warfare`、`planetary`、`ship`、`structures`、`transactions`、`manufacturing_prices`、`loyalty`、`npc_standing`
+  （当前 `GETTERS` 已实装 14 种，`tasks.py` 共定义 32 种）
 
-P1c：
+P2：
 
-- React 18 + TanStack Table/Query + ECharts 前端替换
-- Alembic 迁移、Redis/RQ 作业队列、多用户与并发压测、jEveAssets 数据迁移工具
+- 蓝图 / 工业 / 采矿 / 技能页深化、制造 BOM、fitting 折算、Webhook
 
-不在范围：多用户协作、Webhook、Parquet/DuckDB 冷存储、移动端、跨区套利计算。
+P3（按需）：
+
+- 路线规划、套利扫描、现金流预测、移动端
+
+明确不做（已决策，不是遗漏）：React 18 + TanStack + ECharts 前端替换、Redis/RQ 作业队列、多用户、Stockpile、Tracker 历史记录。
+
+不在范围：多用户协作、Parquet/DuckDB 冷存储、跨区套利计算。
